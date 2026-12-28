@@ -20,11 +20,13 @@
       matchesMode,
       parsePreferredStreamers,
       extractChannelSlugFromUrl,
+      formatCampaignDateLabel,
       formatChannelDisplay,
       isOnCooldown,
       putChannelCooldown,
       isTransientEmptyInventoryScan,
       evaluateAllCompleted,
+      parseCampaignDateWindow,
       buildBadgeSpec,
       buildProgressText
     } from '../shared/parsers.js';
@@ -386,6 +388,233 @@
     const badGqlUser = mapGqlUserLiveResponse({}, 'both');
     assert('mapGqlUserLiveResponse returns ok:false on malformed payload so DOM fallback handles it',
       !badGqlUser.ok
+    );
+
+    // 12. Date rollover & inventory date-window filtering tests
+    const day3NowMs = Date.parse('2026-12-28T15:07:53Z'); // 2026-12-29 00:07:53 KST
+
+    const invDayRollover = mapGqlInventoryResponse({
+      currentUser: {
+        id: '123',
+        inventory: {
+          dropCampaignsInProgress: [
+            {
+              // Yesterday's expired Day 2 campaign STILL holding an unclaimed drop + partial progress
+              id: 'camp_day2',
+              name: 'Escape from Tarkov Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-27T15:00:00Z',
+              endAt: '2026-12-28T15:00:00Z',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              self: { isAccountConnected: true },
+              timeBasedDrops: [
+                {
+                  id: 'd2_1',
+                  name: 'Day2 Claimed',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Common' } }],
+                  self: { dropInstanceID: 'i1', currentMinutesWatched: 60, isClaimed: true }
+                },
+                {
+                  id: 'd2_2',
+                  name: 'Day2 Unclaimed',
+                  requiredMinutesWatched: 120,
+                  benefitEdges: [{ benefit: { name: 'Rare' } }],
+                  self: { dropInstanceID: 'i2', currentMinutesWatched: 120, isClaimed: false }
+                },
+                {
+                  id: 'd2_3',
+                  name: 'Day2 Partial',
+                  requiredMinutesWatched: 360,
+                  benefitEdges: [{ benefit: { name: 'Epic' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 184, isClaimed: false }
+                }
+              ]
+            },
+            {
+              // Today's active Day 3 campaign (0 progress yet)
+              id: 'camp_day3',
+              name: 'Escape from Tarkov Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-28T15:00:00Z',
+              endAt: '2026-12-29T15:00:00Z',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              self: { isAccountConnected: true },
+              timeBasedDrops: [
+                {
+                  id: 'd3_1',
+                  name: 'Day3 Drop 1',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Day3 Common' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 0, isClaimed: false }
+                },
+                {
+                  id: 'd3_2',
+                  name: 'Day3 Drop 2',
+                  requiredMinutesWatched: 120,
+                  benefitEdges: [{ benefit: { name: 'Day3 Rare' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 0, isClaimed: false }
+                }
+              ]
+            }
+          ],
+          gameEventDrops: [
+            {
+              id: 'old_ev',
+              name: 'Yesterday Reward',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              totalCount: 3,
+              lastAwardedAt: '2026-12-28T10:00:00Z'
+            }
+          ]
+        }
+      }
+    }, 'both', day3NowMs);
+    assert('Expired yesterday campaign (even with unclaimed & partial drops) is excluded on new day',
+      invDayRollover.ok &&
+      invDayRollover.result.targetFound &&
+      invDayRollover.result.totalDropCount === 2 &&
+      invDayRollover.result.completedDropCount === 0 &&
+      invDayRollover.result.readyToClaimCount === 0 &&
+      invDayRollover.result.inProgressDropCount === 2 &&
+      invDayRollover.result.claimedDrops.length === 0 &&
+      invDayRollover.result.skippedExpiredCount === 1 &&
+      invDayRollover.result.campaignSignature.includes('camp_day3')
+    );
+
+    // Multi-day single campaign with per-day timeBasedDrops startAt/endAt
+    const invMultiDay = mapGqlInventoryResponse({
+      currentUser: {
+        id: '123',
+        inventory: {
+          dropCampaignsInProgress: [
+            {
+              id: 'camp_winter_2026',
+              name: 'Tarkov Winter Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-26T15:00:00Z',
+              endAt: '2027-01-08T15:00:00Z',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              self: { isAccountConnected: true },
+              timeBasedDrops: [
+                {
+                  id: 'day2_claimed',
+                  name: 'Day2 Drop 1',
+                  startAt: '2026-12-27T15:00:00Z',
+                  endAt: '2026-12-28T15:00:00Z',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Old Claimed' } }],
+                  self: { dropInstanceID: 'x1', currentMinutesWatched: 60, isClaimed: true }
+                },
+                {
+                  id: 'day2_partial',
+                  name: 'Day2 Drop 2',
+                  startAt: '2026-12-27T15:00:00Z',
+                  endAt: '2026-12-28T15:00:00Z',
+                  requiredMinutesWatched: 360,
+                  benefitEdges: [{ benefit: { name: 'Old Partial' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 184, isClaimed: false }
+                },
+                {
+                  id: 'day3_active',
+                  name: 'Day3 Drop 1',
+                  startAt: '2026-12-28T15:00:00Z',
+                  endAt: '2026-12-29T15:00:00Z',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Today Common' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 5, isClaimed: false }
+                },
+                {
+                  id: 'day4_future',
+                  name: 'Day4 Drop 1',
+                  startAt: '2026-12-29T15:00:00Z',
+                  endAt: '2026-12-30T15:00:00Z',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Tomorrow Common' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 0, isClaimed: false }
+                }
+              ]
+            }
+          ],
+          gameEventDrops: []
+        }
+      }
+    }, 'both', day3NowMs);
+    assert('Multi-day campaign excludes expired Day2 drops (even with cur>0/claimed) and future Day4 drops',
+      invMultiDay.ok &&
+      invMultiDay.result.totalDropCount === 1 &&
+      invMultiDay.result.completedDropCount === 0 &&
+      invMultiDay.result.inProgressDropCount === 1 &&
+      invMultiDay.result.inProgressDrops[0].includes('Today Common') &&
+      invMultiDay.result.activeWindowEndAt === Date.parse('2026-12-29T15:00:00Z')
+    );
+
+    // Same-title campaigns on different days must produce distinct signatures
+    const campDay2Sig = mapGqlCampaignsResponse({
+      currentUser: {
+        id: '123',
+        dropCampaigns: [{
+          id: 'camp_day2', name: 'Escape from Tarkov Drops', status: 'ACTIVE',
+          startAt: '2026-12-27T15:00:00Z', endAt: '2026-12-28T15:00:00Z',
+          game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' }
+        }]
+      }
+    }, 'both', Date.parse('2026-12-28T10:00:00Z'));
+    const campDay3Sig = mapGqlCampaignsResponse({
+      currentUser: {
+        id: '123',
+        dropCampaigns: [{
+          id: 'camp_day3', name: 'Escape from Tarkov Drops', status: 'ACTIVE',
+          startAt: '2026-12-28T15:00:00Z', endAt: '2026-12-29T15:00:00Z',
+          game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' }
+        }]
+      }
+    }, 'both', day3NowMs);
+    assert('Same-title campaigns on different days have distinct campaignSignature',
+      campDay2Sig.ok && campDay3Sig.ok &&
+      campDay2Sig.result.campaignSignature !== campDay3Sig.result.campaignSignature &&
+      campDay3Sig.result.activeWindowEndAt === Date.parse('2026-12-29T15:00:00Z')
+    );
+
+    // DOM inventory date window parser tests (Korean, English, numeric, year rollover, ended)
+    const koExpired = parseCampaignDateWindow(
+      'Escape from Tarkov 2026년 12월 27일 (일) 오후 11:00 ~ 2026년 12월 28일 (월) 오후 11:00 GMT+9',
+      day3NowMs
+    );
+    assert('parseCampaignDateWindow rejects expired Korean range',
+      koExpired.parsed && !koExpired.isActive
+    );
+    const koActive = parseCampaignDateWindow(
+      'Escape from Tarkov 2026년 12월 29일 (화) 오전 12:00 ~ 2026년 12월 30일 (수) 오전 12:00 GMT+9',
+      day3NowMs
+    );
+    assert('parseCampaignDateWindow accepts active Korean range',
+      koActive.parsed && koActive.isActive
+    );
+    const koSingleEndExpired = parseCampaignDateWindow(
+      '종료 날짜: 2026년 12월 28일 오후 11:59 GMT+9',
+      day3NowMs
+    );
+    assert('parseCampaignDateWindow rejects expired single Korean end date',
+      koSingleEndExpired.parsed && !koSingleEndExpired.isActive
+    );
+    const enExpired = parseCampaignDateWindow(
+      'Sun, Dec 27, 11:00 PM - Mon, Dec 28, 11:00 PM GMT+9',
+      day3NowMs
+    );
+    assert('parseCampaignDateWindow rejects expired English range',
+      enExpired.parsed && !enExpired.isActive
+    );
+    const yearWrapActive = parseCampaignDateWindow(
+      '12월 29일 오전 12:00 ~ 1월 2일 오전 12:00 GMT+9',
+      day3NowMs
+    );
+    assert('parseCampaignDateWindow handles Dec->Jan year boundary without explicit year',
+      yearWrapActive.parsed && yearWrapActive.isActive
+    );
+    const endedKeyword = parseCampaignDateWindow('Escape from Tarkov Drops (종료됨)', day3NowMs);
+    assert('parseCampaignDateWindow rejects explicit ended keyword',
+      endedKeyword.parsed && !endedKeyword.isActive
     );
 
     const passed = results.filter((r) => r.ok).length;

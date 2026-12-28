@@ -194,6 +194,11 @@ async function startUnifiedAutoMode(initialLog = true) {
     allDoneConfirmStreak: 0,
     pausedAfterAllDropsCompleted: false,
     completedCampaignSignature: '',
+    completedCampaignIds: [],
+    activeCampaignSignature: '',
+    activeCampaignDateLabel: '',
+    activeWindowStartAt: 0,
+    activeWindowEndAt: 0,
     blockedChatWsCount: 0,
     dnrActive: false,
     allowedChannelsByGame: { eft: [], arena: [] }
@@ -204,6 +209,13 @@ async function startUnifiedAutoMode(initialLog = true) {
     currentChannel: '확인 중',
     needsLogin: false,
     allDropsCompleted: false,
+    readyToClaimCount: 0,
+    readyDropNames: [],
+    claimedDropNames: [],
+    inProgressDropNames: [],
+    completedDropCount: 0,
+    totalDropCount: 0,
+    remainingDropCount: 0,
     playerState: '공식 드롭스 캠페인 확인 중',
     dropProgressText: '트위치 캠페인 조회 중...',
     perfStatsText: '시청 탭 OFF · 무탭(GQL) 캠페인 확인 중',
@@ -425,13 +437,18 @@ async function checkTarkovCampaignNow({ manual = false } = {}) {
       }
       const titleSummary = parts.join(' / ') || `${detectedLabel} 드롭스`;
       const campaignKey = `${targetGame.jsMode}:${titleSummary.slice(0, 70)}`;
+      const dateTag = result.campaignDateLabel ? ` (${result.campaignDateLabel})` : '';
 
       await updateRuntime({
         preferredBothGameKey,
         lastCheckTimeStr: lastCheck,
-        lastCampaignKey: campaignKey
+        lastCampaignKey: campaignKey,
+        ...(result.campaignSignature ? { activeCampaignSignature: result.campaignSignature } : {}),
+        ...(result.campaignDateLabel ? { activeCampaignDateLabel: result.campaignDateLabel } : {}),
+        ...(result.activeWindowStartAt ? { activeWindowStartAt: result.activeWindowStartAt } : {}),
+        ...(result.activeWindowEndAt ? { activeWindowEndAt: result.activeWindowEndAt } : {})
       });
-      await appendLog(`드롭스 감지(${usedSource.toUpperCase()}): ${titleSummary} -> 시청 시작`);
+      await appendLog(`드롭스 감지(${usedSource.toUpperCase()}): ${titleSummary}${dateTag} -> 시청 시작`);
       await enterWatchingMode();
     } else {
       const wasChecking = afterStatus.mode === ServiceMode.CHECKING;
@@ -968,27 +985,92 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
   const arenaInProgress = Boolean(scan.arenaInProgress);
   const maxPct = scan.maxProgressPct ?? -1;
 
+  const nowMs = Date.now();
+  const prevWindowExpired =
+    runtime.activeWindowEndAt > 0 && nowMs >= runtime.activeWindowEndAt;
+
   if (isTransientEmptyInventoryScan(scan)) {
-    const nextEmpty = (runtime.emptyInventoryChecks || 0) + 1;
-    await updateRuntime({ emptyInventoryChecks: nextEmpty });
+    // Only count empty inventory strikes once the watch stream is actually playing
+    const nextEmpty = runtime.isHealthyStreaming
+      ? (runtime.emptyInventoryChecks || 0) + 1
+      : runtime.emptyInventoryChecks || 0;
+    const shouldClearStale = prevWindowExpired || status.totalDropCount === 0;
+    await updateRuntime({
+      emptyInventoryChecks: nextEmpty,
+      ...(shouldClearStale
+        ? {
+            peakTotalDropCount: 0,
+            allDoneConfirmStreak: 0,
+            lastReadyToClaimAlertCount: 0
+          }
+        : {})
+    });
+
+    if (shouldClearStale) {
+      const dateTag = runtime.activeCampaignDateLabel
+        ? ` (${runtime.activeCampaignDateLabel})`
+        : '';
+      await updateStatus({
+        readyToClaimCount: 0,
+        readyDropNames: [],
+        claimedDropNames: [],
+        inProgressDropNames: [],
+        completedDropCount: 0,
+        totalDropCount: 0,
+        remainingDropCount: 0,
+        allDropsCompleted: false,
+        dropProgressText:
+          scan.skippedExpiredCount > 0
+            ? `새 드롭스 집계 대기 중${dateTag} · 이전 날짜 진행도 제외됨`
+            : `새 드롭스 진행 내역 집계 대기 중${dateTag}`
+      });
+      await refreshBadge();
+    }
+
     if (manual) {
       const prevTag =
-        status.totalDropCount > 0
+        !shouldClearStale && status.totalDropCount > 0
           ? ` (${status.completedDropCount}/${status.totalDropCount})`
           : '';
-      await appendLog(`인벤토리 진행 내역 대기 중 · 기존 현황 유지${prevTag}`);
+      await appendLog(
+        shouldClearStale
+          ? '새 날짜/캠페인 진행 내역 집계 대기 중 (시청 반영 후 표시)'
+          : `인벤토리 진행 내역 대기 중 · 기존 현황 유지${prevTag}`
+      );
     }
-    return { action: nextEmpty >= 3 ? 'recheck_campaign' : 'none' };
+    return {
+      action: nextEmpty >= 3 ? 'recheck_campaign' : 'none',
+      nextIntervalMin: shouldClearStale
+        ? Timing.INVENTORY_NEAR_COMPLETE_MIN
+        : Timing.INVENTORY_NORMAL_MIN
+    };
   }
 
   const readyNames = (scan.readyDrops || []).filter(Boolean);
   const claimedNames = (scan.claimedDrops || []).filter(Boolean);
   const inProgressNames = (scan.inProgressDrops || []).filter(Boolean);
   const campaignTitles = (scan.campaignTitles || []).filter(Boolean);
-  const currentSig =
-    [...campaignTitles].sort().join('|') || runtime.lastCampaignKey || '';
+  const incomingSig =
+    scan.campaignSignature || [...campaignTitles].sort().join('|') || runtime.lastCampaignKey || '';
+  const campaignRolledOver =
+    prevWindowExpired ||
+    Boolean(
+      incomingSig &&
+        runtime.activeCampaignSignature &&
+        incomingSig !== runtime.activeCampaignSignature
+    );
 
-  const peakTotalDropCount = Math.max(runtime.peakTotalDropCount || 0, rawTotal);
+  if (campaignRolledOver && (status.totalDropCount > 0 || (runtime.peakTotalDropCount || 0) > 0)) {
+    await appendLog(
+      `새 날짜/캠페인 감지${scan.campaignDateLabel ? ` (${scan.campaignDateLabel})` : ''} -> 진행 현황 초기화`
+    );
+  }
+
+  const basePeak = campaignRolledOver ? 0 : runtime.peakTotalDropCount || 0;
+  const baseStreak = campaignRolledOver ? 0 : runtime.allDoneConfirmStreak || 0;
+  const baseReadyAlert = campaignRolledOver ? 0 : runtime.lastReadyToClaimAlertCount || 0;
+
+  const peakTotalDropCount = Math.max(basePeak, rawTotal);
   const effectiveTotal = rawTotal > 0 ? rawTotal : peakTotalDropCount;
   const effectiveCompleted = Math.min(rawCompleted, Math.max(effectiveTotal, rawCompleted));
 
@@ -1024,8 +1106,8 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     effectiveTotal,
     rawTotal,
     peakTotalDropCount,
-    claimedCount: claimedNames.length,
-    prevStreak: runtime.allDoneConfirmStreak
+    claimedCount: scan.claimedInCampaignCount ?? claimedNames.length,
+    prevStreak: baseStreak
   });
 
   if (looksAllCompleted && !allCompletedNow && status.mode === ServiceMode.WATCHING) {
@@ -1033,7 +1115,7 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     await appendLog('전체 달성 후보 감지 -> 1분 후 재확인 후 시청 중단 여부 결정');
   }
 
-  let lastReadyAlert = runtime.lastReadyToClaimAlertCount || 0;
+  let lastReadyAlert = baseReadyAlert;
   if (!allCompletedNow && finalReadyCount > 0) {
     if (finalReadyCount !== lastReadyAlert || manual) {
       lastReadyAlert = finalReadyCount;
@@ -1049,6 +1131,8 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     await appendLog('BSG 계정 미연동 감지 · 트위치/타르코프 연동을 확인해 주세요');
   }
 
+  const resolvedDateLabel =
+    scan.campaignDateLabel || (campaignRolledOver ? '' : runtime.activeCampaignDateLabel || '');
   const progressText = buildProgressText({
     effectiveTotal,
     effectiveCompleted,
@@ -1057,7 +1141,8 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     readyNames,
     summaries: scan.progressSummaries || [],
     targetFound,
-    targetGamePref: prefs.targetGame
+    targetGamePref: prefs.targetGame,
+    campaignDateLabel: resolvedDateLabel
   });
 
   await updateRuntime({
@@ -1066,6 +1151,18 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     allDoneConfirmStreak: nextStreak,
     currentInventoryIntervalMin: nextIntervalMin,
     lastReadyToClaimAlertCount: lastReadyAlert,
+    ...(incomingSig ? { activeCampaignSignature: incomingSig } : {}),
+    activeCampaignDateLabel: resolvedDateLabel,
+    ...(scan.activeWindowStartAt > 0
+      ? { activeWindowStartAt: scan.activeWindowStartAt }
+      : campaignRolledOver
+        ? { activeWindowStartAt: 0 }
+        : {}),
+    ...(scan.activeWindowEndAt > 0
+      ? { activeWindowEndAt: scan.activeWindowEndAt }
+      : campaignRolledOver
+        ? { activeWindowEndAt: 0 }
+        : {}),
     ...(scan.allowedChannelsByGame
       ? { allowedChannelsByGame: scan.allowedChannelsByGame }
       : {}),
@@ -1081,7 +1178,7 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
     completedDropCount: effectiveCompleted,
     totalDropCount: effectiveTotal,
     remainingDropCount: inProgressCount,
-    allDropsCompleted: status.allDropsCompleted && inProgressCount === 0
+    allDropsCompleted: !campaignRolledOver && status.allDropsCompleted && inProgressCount === 0
   });
 
   if (manual && finalReadyCount === 0 && !allCompletedNow) {
@@ -1097,7 +1194,8 @@ async function applyInventoryScanResult(scan, { manual = false } = {}) {
       completed: effectiveCompleted,
       total: effectiveTotal,
       readyNames,
-      signature: currentSig
+      signature: incomingSig,
+      campaignIds: Array.isArray(scan.campaignIds) ? scan.campaignIds : []
     };
   }
   if (shouldRecheckCampaignEnded && status.mode === ServiceMode.WATCHING) {
@@ -1189,8 +1287,39 @@ async function checkInventoryNow({ manual = false } = {}) {
   if (postAction.action === 'all_completed') {
     await enterAllCompletedWaitMode(postAction);
   } else if (postAction.action === 'recheck_campaign') {
-    await appendLog('드롭스 종료 여부 확인 중');
-    await startUnifiedAutoMode(false);
+    // Verify via zero-tab GQL first so we NEVER close/restart the watch tab while today's campaign is still active
+    const auth = await checkTwitchAuth();
+    const prefs = await getPrefs();
+    const targetGame = getTargetGame(prefs.targetGame);
+    const gqlCamp = auth.loggedIn
+      ? await fetchCampaignsGql(auth.token, targetGame.jsMode)
+      : { ok: false };
+
+    if (gqlCamp.ok && gqlCamp.result?.active) {
+      await updateRuntime({
+        emptyInventoryChecks: 0,
+        ...(gqlCamp.result.campaignSignature
+          ? { activeCampaignSignature: gqlCamp.result.campaignSignature }
+          : {}),
+        ...(gqlCamp.result.campaignDateLabel
+          ? { activeCampaignDateLabel: gqlCamp.result.campaignDateLabel }
+          : {}),
+        ...(gqlCamp.result.activeWindowStartAt
+          ? { activeWindowStartAt: gqlCamp.result.activeWindowStartAt }
+          : {}),
+        ...(gqlCamp.result.activeWindowEndAt
+          ? { activeWindowEndAt: gqlCamp.result.activeWindowEndAt }
+          : {})
+      });
+      await scheduleAlarm(
+        Alarms.INVENTORY_CHECK,
+        Timing.INVENTORY_NORMAL_MIN,
+        Timing.INVENTORY_NORMAL_MIN
+      );
+    } else {
+      await appendLog('드롭스 종료 여부 확인 중');
+      await startUnifiedAutoMode(false);
+    }
   } else if (postAction.action === 'switch_game') {
     const label =
       postAction.nextGameKey === 'arena'
@@ -1214,7 +1343,13 @@ async function checkInventoryNow({ manual = false } = {}) {
   }
 }
 
-async function enterAllCompletedWaitMode({ completed, total, readyNames, signature }) {
+async function enterAllCompletedWaitMode({
+  completed,
+  total,
+  readyNames,
+  signature,
+  campaignIds = []
+}) {
   const runtime = await getRuntime();
   await clearAllAlarms();
   if (runtime.watchTabId) {
@@ -1233,6 +1368,7 @@ async function enterAllCompletedWaitMode({ completed, total, readyNames, signatu
     isHealthyStreaming: false,
     pausedAfterAllDropsCompleted: true,
     completedCampaignSignature: signature || '',
+    completedCampaignIds: Array.isArray(campaignIds) ? campaignIds : [],
     lastCheckTimeStr: lastCheck,
     nextCheckTimeStr: nextCheck,
     dnrActive: false
@@ -1348,21 +1484,60 @@ async function checkNewDropsAfterCompletion({ manual = false } = {}) {
     const campEft = (campResult?.eftTitle || '').trim();
     const campArena = (campResult?.arenaTitle || '').trim();
     const sig = (runtime.completedCampaignSignature || '').toLowerCase();
+    const completedIds = new Set(
+      Array.isArray(runtime.completedCampaignIds) ? runtime.completedCampaignIds : []
+    );
+    const activeCampIds = Array.isArray(campResult?.campaignIds) ? campResult.campaignIds : [];
+    const hasNewCampaignId =
+      completedIds.size > 0 &&
+      activeCampIds.length > 0 &&
+      activeCampIds.some((id) => !completedIds.has(id));
+    const completedWindowExpired =
+      runtime.activeWindowEndAt > 0 && Date.now() >= runtime.activeWindowEndAt;
+
     const brandNewCampaignDetected =
       Boolean(campResult?.active) &&
-      Boolean(campEft || campArena) &&
-      Boolean(sig) &&
-      (!campEft || !sig.includes(campEft.toLowerCase())) &&
-      (!campArena || !sig.includes(campArena.toLowerCase()));
+      (completedWindowExpired ||
+        hasNewCampaignId ||
+        (completedIds.size === 0 &&
+          Boolean(campEft || campArena) &&
+          Boolean(sig) &&
+          (!campEft || !sig.includes(campEft.toLowerCase())) &&
+          (!campArena || !sig.includes(campArena.toLowerCase()))));
 
     if (newInProgress > 0 || brandNewCampaignDetected) {
+      const nextDateLabel =
+        invResult?.campaignDateLabel || campResult?.campaignDateLabel || '';
       await updateRuntime({
         pausedAfterAllDropsCompleted: false,
         peakTotalDropCount: 0,
         allDoneConfirmStreak: 0,
-        completedCampaignSignature: ''
+        completedCampaignSignature: '',
+        completedCampaignIds: [],
+        activeCampaignSignature:
+          invResult?.campaignSignature || campResult?.campaignSignature || '',
+        activeCampaignDateLabel: nextDateLabel,
+        activeWindowStartAt:
+          invResult?.activeWindowStartAt || campResult?.activeWindowStartAt || 0,
+        activeWindowEndAt:
+          invResult?.activeWindowEndAt || campResult?.activeWindowEndAt || 0
       });
-      await appendLog(`새 드롭스 감지 (잔여 ${newInProgress}개) -> 자동 시청 재개`);
+      await updateStatus({
+        readyToClaimCount: 0,
+        readyDropNames: [],
+        claimedDropNames: [],
+        inProgressDropNames: [],
+        completedDropCount: 0,
+        totalDropCount: 0,
+        remainingDropCount: 0,
+        allDropsCompleted: false,
+        dropProgressText: nextDateLabel
+          ? `새 드롭스 감지 (${nextDateLabel}) · 집계 시작 중`
+          : '새 드롭스 감지 · 집계 시작 중'
+      });
+      await appendLog(
+        `새 드롭스 감지${nextDateLabel ? ` (${nextDateLabel})` : ''} (잔여 ${newInProgress}개) -> 자동 시청 재개`
+      );
       await enterWatchingMode();
       return;
     }
@@ -1777,6 +1952,7 @@ async function restoreOnStartup() {
         runtime.currentInventoryIntervalMin || Timing.INVENTORY_NORMAL_MIN
       );
       checkWatchHealth().catch(() => {});
+      checkInventoryNow({ manual: false }).catch(() => {});
     } else {
       await startUnifiedAutoMode(false);
     }

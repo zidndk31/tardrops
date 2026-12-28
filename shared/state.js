@@ -46,6 +46,7 @@ export const DEFAULT_RUNTIME = Object.freeze({
   allDoneConfirmStreak: 0,
   pausedAfterAllDropsCompleted: false,
   completedCampaignSignature: '',
+  completedCampaignIds: [],
   lastCheckTimeStr: '',
   nextCheckTimeStr: '',
   lastStreamEndedSignalAt: 0,
@@ -53,6 +54,10 @@ export const DEFAULT_RUNTIME = Object.freeze({
   dnrActive: false,
   channelCooldowns: {},
   lastCampaignKey: '',
+  activeCampaignSignature: '',
+  activeCampaignDateLabel: '',
+  activeWindowStartAt: 0,
+  activeWindowEndAt: 0,
   tempTabIds: [],
   lastScanSource: 'gql',
   allowedChannelsByGame: { eft: [], arena: [] }

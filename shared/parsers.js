@@ -162,6 +162,183 @@ export function evaluateAllCompleted({
   return { looksAllCompleted, nextStreak, allCompletedNow };
 }
 
+export function formatCampaignDateLabel(startMs, endMs) {
+  const fmt = (ms) => {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const d = new Date(ms);
+    return `${d.getMonth() + 1}/${d.getDate()}`;
+  };
+  const s = fmt(startMs);
+  const e = fmt(endMs);
+  if (s && e) return s === e ? s : `${s}~${e}`;
+  if (e) return `~${e}`;
+  if (s) return `${s}~`;
+  return '';
+}
+
+/**
+ * Parses campaign start/end dates from Twitch /drops/inventory text (Korean, English, numeric)
+ * and determines whether the campaign window is currently active at nowMs.
+ */
+export function parseCampaignDateWindow(rawText, nowMs = Date.now()) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!text) {
+    return { parsed: false, isActive: true, startMs: null, endMs: null, dateLabel: '' };
+  }
+
+  // Past-tense ended markers (explicitly exclude future labels like "종료 날짜" / "Ends on")
+  if (/(?:종료됨|만료됨|\bended\b|\bexpired\b)/i.test(text)) {
+    return { parsed: true, isActive: false, startMs: null, endMs: nowMs - 1, dateLabel: '' };
+  }
+
+  // Optional explicit timezone offset shared across the header line
+  let tzOffsetMin = null;
+  const tzMatch = text.match(/\b(?:GMT|UTC)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b/i);
+  if (tzMatch) {
+    const sign = tzMatch[1] === '-' ? -1 : 1;
+    tzOffsetMin = sign * (parseInt(tzMatch[2], 10) * 60 + parseInt(tzMatch[3] || '0', 10));
+  } else if (/\bKST\b/i.test(text)) {
+    tzOffsetMin = 540;
+  } else if (/\b(?:UTC|GMT)\b/i.test(text)) {
+    tzOffsetMin = 0;
+  }
+
+  const nowDate = new Date(nowMs);
+  const nowYear = nowDate.getFullYear();
+
+  const toEpoch = (year, month, day, hour, minute, second, ms) => {
+    if (tzOffsetMin !== null) {
+      return Date.UTC(year, month - 1, day, hour, minute, second, ms) - tzOffsetMin * 60 * 1000;
+    }
+    return new Date(year, month - 1, day, hour, minute, second, ms).getTime();
+  };
+
+  const inferYear = (month, day, hour, minute) => {
+    let bestYear = nowYear;
+    let bestDiff = Infinity;
+    for (const y of [nowYear - 1, nowYear, nowYear + 1]) {
+      const candidate = toEpoch(y, month, day, hour, minute, 0, 0);
+      const diff = Math.abs(candidate - nowMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestYear = y;
+      }
+    }
+    return bestYear;
+  };
+
+  const normalizeHour = (h, meridiem) => {
+    let hh = Number(h);
+    const m = String(meridiem || '').toUpperCase();
+    if (m === '오전' || m === 'AM') {
+      if (hh === 12) hh = 0;
+    } else if (m === '오후' || m === 'PM') {
+      if (hh < 12) hh += 12;
+    }
+    return hh;
+  };
+
+  const tokens = [];
+  const pushToken = (index, rawYear, month, day, hasTime, hour, minute) => {
+    if (month < 1 || month > 12 || day < 1 || day > 31) return;
+    const h = hasTime ? hour : 0;
+    const min = hasTime ? minute : 0;
+    const year = rawYear ? Number(rawYear) : inferYear(month, day, h, min);
+    tokens.push({ index, year, month, day, hasTime, hour: h, minute: min });
+  };
+
+  // 1) Korean dates: "2026년 12월 28일 (월) 오후 11:00" or "12월 28일 23:00"
+  const koRe =
+    /(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?(?:\s*(오전|오후)?\s*(\d{1,2})\s*:\s*(\d{2}))?/g;
+  for (const m of text.matchAll(koRe)) {
+    const hasTime = Boolean(m[5]);
+    const hh = hasTime ? normalizeHour(m[5], m[4]) : 0;
+    const mm = hasTime ? parseInt(m[6], 10) : 0;
+    pushToken(m.index, m[1], parseInt(m[2], 10), parseInt(m[3], 10), hasTime, hh, mm);
+  }
+
+  // 2) Numeric ISO/dot dates: "2026-12-28 23:00" or "2026. 12. 28."
+  if (tokens.length === 0) {
+    const numRe =
+      /(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})\.?(?:\s*(오전|오후)?\s*(\d{1,2})\s*:\s*(\d{2})(?:\s*(AM|PM))?)?/gi;
+    for (const m of text.matchAll(numRe)) {
+      const hasTime = Boolean(m[5]);
+      const hh = hasTime ? normalizeHour(m[5], m[4] || m[7]) : 0;
+      const mm = hasTime ? parseInt(m[6], 10) : 0;
+      pushToken(m.index, m[1], parseInt(m[2], 10), parseInt(m[3], 10), hasTime, hh, mm);
+    }
+  }
+
+  // 3) English month dates: "Mon, Dec 28, 2026, 11:59 PM" or "Dec 28, 11:00 PM"
+  if (tokens.length === 0) {
+    const monthMap = {
+      jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+      jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+    };
+    const enRe =
+      /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:,?\s*(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?/gi;
+    for (const m of text.matchAll(enRe)) {
+      const mon = monthMap[m[1].slice(0, 3).toLowerCase()];
+      const hasTime = Boolean(m[4]);
+      const hh = hasTime ? normalizeHour(m[4], m[6]) : 0;
+      const mm = hasTime ? parseInt(m[5], 10) : 0;
+      pushToken(m.index, m[3], mon, parseInt(m[2], 10), hasTime, hh, mm);
+    }
+  }
+
+  if (tokens.length === 0) {
+    return { parsed: false, isActive: true, startMs: null, endMs: null, dateLabel: '' };
+  }
+
+  tokens.sort((a, b) => a.index - b.index);
+
+  const tokenToMs = (tok, asEnd) => {
+    if (tok.hasTime) {
+      return toEpoch(tok.year, tok.month, tok.day, tok.hour, tok.minute, 0, 0);
+    }
+    return asEnd
+      ? toEpoch(tok.year, tok.month, tok.day, 23, 59, 59, 999)
+      : toEpoch(tok.year, tok.month, tok.day, 0, 0, 0, 0);
+  };
+
+  if (tokens.length >= 2) {
+    const startMs = tokenToMs(tokens[0], false);
+    const endMs = tokenToMs(tokens[1], true);
+    const isActive = nowMs >= startMs && nowMs < endMs;
+    return {
+      parsed: true,
+      isActive,
+      startMs,
+      endMs,
+      dateLabel: formatCampaignDateLabel(startMs, endMs)
+    };
+  }
+
+  // Single date token: infer whether it marks an end date or start date
+  const tok = tokens[0];
+  const isEndHint = /(?:종료|까지|마감|\bends?\b|\buntil\b|\bbefore\b)/i.test(text);
+  const isStartHint = /(?:시작|부터|\bstarts?\b|\bfrom\b)/i.test(text);
+  if (isEndHint || !isStartHint) {
+    const endMs = tokenToMs(tok, true);
+    return {
+      parsed: true,
+      isActive: nowMs < endMs,
+      startMs: null,
+      endMs,
+      dateLabel: formatCampaignDateLabel(null, endMs)
+    };
+  }
+
+  const startMs = tokenToMs(tok, false);
+  return {
+    parsed: true,
+    isActive: nowMs >= startMs,
+    startMs,
+    endMs: null,
+    dateLabel: formatCampaignDateLabel(startMs, null)
+  };
+}
+
 export function buildProgressText({
   effectiveTotal,
   effectiveCompleted,
@@ -170,13 +347,15 @@ export function buildProgressText({
   readyNames,
   summaries,
   targetFound,
-  targetGamePref
+  targetGamePref,
+  campaignDateLabel = ''
 }) {
   const targetGame = getTargetGame(targetGamePref);
   const lines = [];
+  const dateSuffix = campaignDateLabel ? ` (${campaignDateLabel})` : '';
 
   if (effectiveTotal > 0) {
-    let header = `진행 현황: 총 ${effectiveTotal}개 중 ${effectiveCompleted}개 달성`;
+    let header = `진행 현황${dateSuffix}: 총 ${effectiveTotal}개 중 ${effectiveCompleted}개 달성`;
     if (inProgressCount > 0) header += ` (${inProgressCount}개 남음)`;
     if (finalReadyCount > 0) header += ` · 수령 대기 ${finalReadyCount}개`;
     lines.push(header);
@@ -195,8 +374,8 @@ export function buildProgressText({
   } else if (finalReadyCount === 0 && effectiveTotal === 0) {
     lines.push(
       targetFound
-        ? `[${targetGame.shortBadge}] 드롭스 진행률 집계 중`
-        : `진행 중인 [${targetGame.shortBadge}] 드롭스 없음`
+        ? `[${targetGame.shortBadge}] 드롭스 진행률 집계 중${dateSuffix}`
+        : `진행 중인 [${targetGame.shortBadge}] 드롭스 없음${dateSuffix}`
     );
   }
 

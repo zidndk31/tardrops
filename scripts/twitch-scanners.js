@@ -506,7 +506,12 @@ export function scanInventoryFn(targetMode) {
     claimedDrops: [],
     inProgressDrops: [],
     campaignTitles: [],
-    progressSummaries: []
+    progressSummaries: [],
+    campaignSignature: '',
+    activeWindowStartAt: 0,
+    activeWindowEndAt: 0,
+    campaignDateLabel: '',
+    skippedExpiredCount: 0
   };
 
   try {
@@ -647,16 +652,135 @@ export function scanInventoryFn(targetMode) {
       ([c], idx, arr) => !arr.some(([other], j) => j !== idx && other.contains(c) && other !== c)
     );
 
-    if (entries.length > 0) {
-      out.targetFound = true;
-    }
+    const nowMs = Date.now();
+    const parseDateWindowDom = (rawText) => {
+      const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+      if (!text) return { parsed: false, isActive: true, startMs: null, endMs: null };
+      if (/(?:종료됨|만료됨|\bended\b|\bexpired\b)/i.test(text)) {
+        return { parsed: true, isActive: false, startMs: null, endMs: nowMs - 1 };
+      }
+
+      let tzOffsetMin = null;
+      const tzMatch = text.match(/\b(?:GMT|UTC)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b/i);
+      if (tzMatch) {
+        const sign = tzMatch[1] === '-' ? -1 : 1;
+        tzOffsetMin = sign * (parseInt(tzMatch[2], 10) * 60 + parseInt(tzMatch[3] || '0', 10));
+      } else if (/\bKST\b/i.test(text)) {
+        tzOffsetMin = 540;
+      } else if (/\b(?:UTC|GMT)\b/i.test(text)) {
+        tzOffsetMin = 0;
+      }
+
+      const nowYear = new Date(nowMs).getFullYear();
+      const toEpoch = (y, mo, d, hh, mm, ss, ms) =>
+        tzOffsetMin !== null
+          ? Date.UTC(y, mo - 1, d, hh, mm, ss, ms) - tzOffsetMin * 60 * 1000
+          : new Date(y, mo - 1, d, hh, mm, ss, ms).getTime();
+      const inferYear = (mo, d, hh, mm) => {
+        let bestY = nowYear;
+        let bestDiff = Infinity;
+        for (const y of [nowYear - 1, nowYear, nowYear + 1]) {
+          const diff = Math.abs(toEpoch(y, mo, d, hh, mm, 0, 0) - nowMs);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestY = y;
+          }
+        }
+        return bestY;
+      };
+      const normHr = (h, mer) => {
+        let hh = Number(h);
+        const m = String(mer || '').toUpperCase();
+        if (m === '오전' || m === 'AM') {
+          if (hh === 12) hh = 0;
+        } else if (m === '오후' || m === 'PM') {
+          if (hh < 12) hh += 12;
+        }
+        return hh;
+      };
+
+      const tokens = [];
+      const pushTok = (idx, rawY, mo, d, hasT, hh, mm) => {
+        if (mo < 1 || mo > 12 || d < 1 || d > 31) return;
+        const h = hasT ? hh : 0;
+        const mi = hasT ? mm : 0;
+        const y = rawY ? Number(rawY) : inferYear(mo, d, h, mi);
+        tokens.push({ idx, y, mo, d, hasT, h, mi });
+      };
+
+      const koRe =
+        /(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?(?:\s*(오전|오후)?\s*(\d{1,2})\s*:\s*(\d{2}))?/g;
+      for (const m of text.matchAll(koRe)) {
+        const hasT = Boolean(m[5]);
+        pushTok(m.index, m[1], parseInt(m[2], 10), parseInt(m[3], 10), hasT, hasT ? normHr(m[5], m[4]) : 0, hasT ? parseInt(m[6], 10) : 0);
+      }
+      if (tokens.length === 0) {
+        const numRe =
+          /(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})\.?(?:\s*(오전|오후)?\s*(\d{1,2})\s*:\s*(\d{2})(?:\s*(AM|PM))?)?/gi;
+        for (const m of text.matchAll(numRe)) {
+          const hasT = Boolean(m[5]);
+          pushTok(m.index, m[1], parseInt(m[2], 10), parseInt(m[3], 10), hasT, hasT ? normHr(m[5], m[4] || m[7]) : 0, hasT ? parseInt(m[6], 10) : 0);
+        }
+      }
+      if (tokens.length === 0) {
+        const mMap = {
+          jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+          jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+        };
+        const enRe =
+          /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:,?\s*(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?/gi;
+        for (const m of text.matchAll(enRe)) {
+          const hasT = Boolean(m[4]);
+          pushTok(m.index, m[3], mMap[m[1].slice(0, 3).toLowerCase()], parseInt(m[2], 10), hasT, hasT ? normHr(m[4], m[6]) : 0, hasT ? parseInt(m[5], 10) : 0);
+        }
+      }
+
+      if (tokens.length === 0) return { parsed: false, isActive: true, startMs: null, endMs: null };
+      tokens.sort((a, b) => a.idx - b.idx);
+      const tokMs = (t, asEnd) =>
+        t.hasT
+          ? toEpoch(t.y, t.mo, t.d, t.h, t.mi, 0, 0)
+          : asEnd
+            ? toEpoch(t.y, t.mo, t.d, 23, 59, 59, 999)
+            : toEpoch(t.y, t.mo, t.d, 0, 0, 0, 0);
+
+      if (tokens.length >= 2) {
+        const startMs = tokMs(tokens[0], false);
+        const endMs = tokMs(tokens[1], true);
+        return { parsed: true, isActive: nowMs >= startMs && nowMs < endMs, startMs, endMs };
+      }
+      const isEndHint = /(?:종료|까지|마감|\bends?\b|\buntil\b|\bbefore\b)/i.test(text);
+      const isStartHint = /(?:시작|부터|\bstarts?\b|\bfrom\b)/i.test(text);
+      if (isEndHint || !isStartHint) {
+        const endMs = tokMs(tokens[0], true);
+        return { parsed: true, isActive: nowMs < endMs, startMs: null, endMs };
+      }
+      const startMs = tokMs(tokens[0], false);
+      return { parsed: true, isActive: nowMs >= startMs, startMs, endMs: null };
+    };
 
     const usedNameCounts = new Map();
+    const sigParts = [];
+    const activeStarts = [];
+    const activeEnds = [];
     let readyIdx = 0;
+    let activeEntryCount = 0;
 
     for (const [container, gKey] of entries) {
       const gameTag = gKey === 'arena' ? '[아레나]' : '[본편]';
       const cText = container.innerText || '';
+
+      // Check campaign header dates strictly so expired previous-day campaigns are skipped
+      const headerSlice = cText.slice(0, 650);
+      const dateWin = parseDateWindowDom(headerSlice);
+      if (dateWin.parsed && !dateWin.isActive) {
+        out.skippedExpiredCount += 1;
+        continue;
+      }
+
+      activeEntryCount += 1;
+      if (dateWin.startMs) activeStarts.push(dateWin.startMs);
+      if (dateWin.endMs) activeEnds.push(dateWin.endMs);
 
       const firstLine = normText(
         cText
@@ -667,6 +791,9 @@ export function scanInventoryFn(targetMode) {
       if (firstLine && firstLine.length <= 90) {
         out.campaignTitles.push(gameTag + ' ' + firstLine);
       }
+      sigParts.push(
+        `${gKey}|${firstLine.slice(0, 60)}|${dateWin.startMs || ''}|${dateWin.endMs || ''}`
+      );
 
       if (/연결|connect/i.test(cText) && /계정|account|게임\s*계정/i.test(cText)) {
         const connectEl = Array.from(container.querySelectorAll('a, button')).find((el) =>
@@ -845,48 +972,21 @@ export function scanInventoryFn(targetMode) {
       }
     }
 
+    out.targetFound = activeEntryCount > 0;
+    out.campaignSignature = sigParts.sort().join('||');
+    out.activeWindowStartAt = activeStarts.length > 0 ? Math.min(...activeStarts) : 0;
+    out.activeWindowEndAt = activeEnds.length > 0 ? Math.min(...activeEnds) : 0;
+    const fmtMd = (ms) => {
+      if (!ms) return '';
+      const d = new Date(ms);
+      return `${d.getMonth() + 1}/${d.getDate()}`;
+    };
+    const sLbl = fmtMd(out.activeWindowStartAt);
+    const eLbl = fmtMd(out.activeWindowEndAt);
+    out.campaignDateLabel = sLbl && eLbl ? (sLbl === eLbl ? sLbl : `${sLbl}~${eLbl}`) : eLbl ? `~${eLbl}` : sLbl ? `${sLbl}~` : '';
+
     out.completedDropCount = out.readyToClaimCount + out.claimedInCampaignCount;
     out.totalDropCount = out.inProgressDropCount + out.completedDropCount;
-
-    // Scan bottom "Claimed / 수령함" section
-    try {
-      const claimedHeadings = Array.from(main.querySelectorAll('h1, h2, h3, h4, p, span')).filter(
-        (el) => /^(수령함|획득한\s*보상|claimed)$/i.test(normText(el.innerText || ''))
-      );
-      const claimedSeen = new Set(out.claimedDrops);
-      for (const h of claimedHeadings) {
-        const sec =
-          h.parentElement && h.parentElement.parentElement ? h.parentElement.parentElement : h.parentElement;
-        if (!sec) continue;
-        const cards = Array.from(sec.querySelectorAll('div, li, article'));
-        for (const card of cards) {
-          const ct = normText(card.innerText || '');
-          if (ct.length < 6 || ct.length > 160) continue;
-          if (card.querySelector('[role="progressbar"]')) continue;
-          const gKey = classifyGame('', ct);
-          if (!matchesMode(gKey, targetMode)) continue;
-          if (
-            Array.from(card.querySelectorAll('div, li, article')).some((ch) => {
-              const t2 = normText(ch.innerText || '');
-              return t2.length >= 6 && t2.length <= 160 && matchesMode(classifyGame('', t2), targetMode);
-            })
-          ) {
-            continue;
-          }
-          const gTag = gKey === 'arena' ? '[아레나]' : '[본편]';
-          const cleanTitle = ct
-            .replace(/Escape from Tarkov: Arena|Escape from Tarkov|이스케이프 프롬 타르코프/gi, '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 56);
-          const entry = gTag + ' ' + (cleanTitle || 'Tarkov Drop');
-          if (!claimedSeen.has(entry) && out.claimedDrops.length < 30) {
-            claimedSeen.add(entry);
-            out.claimedDrops.push(entry);
-          }
-        }
-      }
-    } catch (_) {}
   } catch (e) {
     out.progressSummaries.push('파싱 오류: ' + String(e));
   }
