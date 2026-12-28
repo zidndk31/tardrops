@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>Tarkov Drops Extension Unit Tests</title>
+  <style>
+    body { font-family: Consolas, monospace; background: #0e1014; color: #f0f3f8; padding: 16px; }
+    .pass { color: #3fb950; }
+    .fail { color: #f85149; font-weight: bold; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h2>Tarkov Drops Chrome Extension — Unit Tests</h2>
+  <pre id="out">Running...</pre>
+  <script type="module">
+    import { ServiceMode } from '../shared/constants.js';
+    import {
+      classifyGame,
+      matchesMode,
+      parsePreferredStreamers,
+      formatChannelDisplay,
+      isOnCooldown,
+      putChannelCooldown,
+      isTransientEmptyInventoryScan,
+      evaluateAllCompleted,
+      buildBadgeSpec,
+      buildProgressText
+    } from '../shared/parsers.js';
+    import {
+      buildDnrRulesForTabs,
+      extractTabSetsFromSessionRules,
+      CRITICAL_ALLOW_DOMAINS,
+      BLOCKED_TRACKER_DOMAINS
+    } from '../background/resource-blocker.js';
+    import {
+      mapGqlCampaignsResponse,
+      mapGqlInventoryResponse,
+      mapGqlGameStreamsResponse
+    } from '../background/twitch-gql.js';
+
+    const results = [];
+    function assert(name, cond, detail = '') {
+      if (cond) {
+        results.push({ ok: true, line: `PASS: ${name}` });
+      } else {
+        results.push({ ok: false, line: `FAIL: ${name} ${detail}` });
+      }
+    }
+
+    // 1. Game classification & mode matching
+    assert('classifyGame detects EFT by URL', classifyGame('/directory/category/escape-from-tarkov', '') === 'eft');
+    assert('classifyGame detects Arena by URL', classifyGame('/directory/category/escape-from-tarkov-arena', '') === 'arena');
+    assert('classifyGame detects Arena by Korean text', classifyGame('', '타르코프: 아레나 드롭스') === 'arena');
+    assert('classifyGame detects EFT by text', classifyGame('', 'Escape from Tarkov Drops') === 'eft');
+    assert('classifyGame ignores unrelated games', classifyGame('/directory/category/valorant', 'VALORANT') === 'other');
+    assert('matchesMode both accepts eft & arena', matchesMode('eft', 'both') && matchesMode('arena', 'both') && !matchesMode('other', 'both'));
+    assert('matchesMode eft only', matchesMode('eft', 'eft') && !matchesMode('arena', 'eft'));
+    assert('matchesMode arena only', matchesMode('arena', 'arena') && !matchesMode('eft', 'arena'));
+
+    // 2. Preferred streamers parser
+    const parsedStreamers = parsePreferredStreamers('@Pestily, LVNDMARK\n  glorious_e , pestily, x, invalid-name!');
+    assert(
+      'parsePreferredStreamers normalizes, deduplicates, filters',
+      JSON.stringify(parsedStreamers) === JSON.stringify(['pestily', 'lvndmark', 'glorious_e']),
+      JSON.stringify(parsedStreamers)
+    );
+
+    // 3. Cooldown logic (20m)
+    const t0 = 1_700_000_000_000;
+    const cd = putChannelCooldown({}, 'Pestily', t0, 20 * 60 * 1000);
+    assert('isOnCooldown true within 20m', isOnCooldown(cd, 'pestily', t0 + 19 * 60 * 1000));
+    assert('isOnCooldown false after 20m', !isOnCooldown(cd, 'pestily', t0 + 20 * 60 * 1000 + 1));
+
+    // 4. Transient empty inventory protection
+    assert(
+      'isTransientEmptyInventoryScan catches empty load',
+      isTransientEmptyInventoryScan({ targetFound: false, totalDropCount: 0, readyToClaimCount: 0, inProgressDropCount: 0 })
+    );
+    assert(
+      'isTransientEmptyInventoryScan allows real targetFound',
+      !isTransientEmptyInventoryScan({ targetFound: true, totalDropCount: 11, readyToClaimCount: 2, inProgressDropCount: 9 })
+    );
+
+    // 5. All-completed 2-consecutive-check guard
+    const firstCheck = evaluateAllCompleted({
+      targetFound: true,
+      inProgressCount: 0,
+      eftInProgress: false,
+      arenaInProgress: false,
+      finalReadyCount: 2,
+      effectiveTotal: 11,
+      rawTotal: 11,
+      peakTotalDropCount: 11,
+      claimedCount: 9,
+      prevStreak: 0
+    });
+    assert('evaluateAllCompleted streak 1 waits for confirmation', firstCheck.looksAllCompleted && !firstCheck.allCompletedNow && firstCheck.nextStreak === 1);
+
+    const secondCheck = evaluateAllCompleted({
+      targetFound: true,
+      inProgressCount: 0,
+      eftInProgress: false,
+      arenaInProgress: false,
+      finalReadyCount: 2,
+      effectiveTotal: 11,
+      rawTotal: 11,
+      peakTotalDropCount: 11,
+      claimedCount: 9,
+      prevStreak: firstCheck.nextStreak
+    });
+    assert('evaluateAllCompleted streak 2 confirms stop watching', secondCheck.allCompletedNow && secondCheck.nextStreak === 2);
+
+    const truncatedCheck = evaluateAllCompleted({
+      targetFound: true,
+      inProgressCount: 0,
+      eftInProgress: false,
+      arenaInProgress: false,
+      finalReadyCount: 1,
+      effectiveTotal: 11,
+      rawTotal: 4,
+      peakTotalDropCount: 11,
+      claimedCount: 3,
+      prevStreak: 1
+    });
+    assert('evaluateAllCompleted rejects partial DOM load below peakTotalDropCount', !truncatedCheck.looksAllCompleted && !truncatedCheck.allCompletedNow);
+
+    // 6. Toolbar icon badge specs
+    assert('Badge IDLE empty', buildBadgeSpec({ mode: ServiceMode.IDLE }).text === '');
+    assert('Badge CHECKING dots', buildBadgeSpec({ mode: ServiceMode.CHECKING }).text === '...');
+    assert('Badge WAITING_FOR_DROPS 대기', buildBadgeSpec({ mode: ServiceMode.WAITING_FOR_DROPS, allDropsCompleted: false }).text === '대기');
+    assert('Badge WAITING_FOR_DROPS all done no ready -> 완료', buildBadgeSpec({ mode: ServiceMode.WAITING_FOR_DROPS, allDropsCompleted: true, readyToClaimCount: 0 }).text === '완료');
+    assert('Badge WAITING_FOR_DROPS all done with ready -> !2', buildBadgeSpec({ mode: ServiceMode.WAITING_FOR_DROPS, allDropsCompleted: true, readyToClaimCount: 2 }).text === '!2');
+    assert('Badge WATCHING progress ratio -> 3/11', buildBadgeSpec({ mode: ServiceMode.WATCHING, readyToClaimCount: 0, completedDropCount: 3, totalDropCount: 11 }).text === '3/11');
+    assert('Badge WATCHING ready overrides -> !1', buildBadgeSpec({ mode: ServiceMode.WATCHING, readyToClaimCount: 1, completedDropCount: 3, totalDropCount: 11 }).text === '!1');
+    assert('Badge needsLogin -> 인증', buildBadgeSpec({ mode: ServiceMode.WATCHING, needsLogin: true }).text === '인증');
+
+    // 7. Progress text & channel display
+    assert('formatChannelDisplay arena', formatChannelDisplay('pestily', 'arena') === '[아레나] pestily');
+    const progTxt = buildProgressText({
+      effectiveTotal: 11,
+      effectiveCompleted: 3,
+      inProgressCount: 8,
+      finalReadyCount: 2,
+      readyNames: ['[본편] Drop A', '[본편] Drop B'],
+      summaries: ['[본편] Drop C 75%'],
+      targetFound: true,
+      targetGamePref: 'both'
+    });
+    assert('buildProgressText includes ratio and ready count', progTxt.includes('총 11개 중 3개 달성 (8개 남음) · 수령 대기 2개'));
+
+    // 8. DNR resource blocker rules (scoped to tabIds only!)
+    const rulesEmpty = buildDnrRulesForTabs([], []);
+    assert('DNR returns 0 rules when no managed tabs', rulesEmpty.length === 0);
+
+    const rules = buildDnrRulesForTabs([42], [99]);
+    const allowRule = rules.find((r) => r.action.type === 'allow');
+    const blockRules = rules.filter((r) => r.action.type === 'block');
+    assert('DNR allow rule has highest priority (3) and covers critical domains',
+      allowRule && allowRule.priority === 3 &&
+      allowRule.condition.requestDomains.includes('gql.twitch.tv') &&
+      allowRule.condition.requestDomains.includes('spade.twitch.tv') &&
+      allowRule.condition.requestDomains.includes('countess.twitch.tv') &&
+      allowRule.condition.requestDomains.includes('ttvnw.net')
+    );
+    assert('DNR every rule is strictly scoped to managed tabIds',
+      rules.every((r) => Array.isArray(r.condition.tabIds) && r.condition.tabIds.length > 0)
+    );
+    const trackerRule = blockRules.find((r) => (r.condition.requestDomains || []).includes('doubleclick.net'));
+    assert('DNR blocks trackers & emote CDNs on stealth tab only',
+      trackerRule && trackerRule.condition.tabIds.includes(42) && !trackerRule.condition.tabIds.includes(99)
+    );
+    const claimRule = rules.find((r) => r.condition.tabIds.includes(99));
+    assert('DNR claim tab uses minimal image/font blocking (never blocks Twitch integrity scripts)',
+      claimRule && claimRule.condition.resourceTypes.includes('image') && !claimRule.condition.resourceTypes.includes('script')
+    );
+
+    // 9. Read-only GQL mappers
+    const nowMs = Date.parse('2026-12-28T12:00:00Z');
+    const campGql = mapGqlCampaignsResponse({
+      currentUser: {
+        id: '123',
+        dropCampaigns: [
+          {
+            id: 'c1',
+            name: 'New Year Tarkov Drops Day 2',
+            status: 'ACTIVE',
+            startAt: '2026-12-28T00:00:00Z',
+            endAt: '2026-12-29T00:00:00Z',
+            game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' }
+          },
+          {
+            id: 'c2',
+            name: 'Expired Arena Drops',
+            status: 'EXPIRED',
+            startAt: '2026-12-01T00:00:00Z',
+            endAt: '2026-12-05T00:00:00Z',
+            game: { slug: 'escape-from-tarkov-arena', displayName: 'Escape from Tarkov: Arena' }
+          }
+        ]
+      }
+    }, 'both', nowMs);
+    assert('GQL campaigns mapper detects active EFT and ignores expired Arena',
+      campGql.ok && campGql.result.active && campGql.result.eftActive && !campGql.result.arenaActive && campGql.result.totalCampaigns === 1
+    );
+
+    const invGql = mapGqlInventoryResponse({
+      currentUser: {
+        id: '123',
+        inventory: {
+          dropCampaignsInProgress: [
+            {
+              id: 'c1',
+              name: 'Day 2 Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-28T00:00:00Z',
+              endAt: '2026-12-29T00:00:00Z',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              self: { isAccountConnected: true },
+              timeBasedDrops: [
+                {
+                  id: 'd1',
+                  name: 'Drop 1',
+                  requiredMinutesWatched: 60,
+                  benefitEdges: [{ benefit: { name: 'Common Crate' } }],
+                  self: { dropInstanceID: 'inst1', currentMinutesWatched: 60, isClaimed: true }
+                },
+                {
+                  id: 'd2',
+                  name: 'Drop 2',
+                  requiredMinutesWatched: 120,
+                  benefitEdges: [{ benefit: { name: 'Rare Crate' } }],
+                  self: { dropInstanceID: 'inst2', currentMinutesWatched: 120, isClaimed: false }
+                },
+                {
+                  id: 'd3',
+                  name: 'Drop 3',
+                  requiredMinutesWatched: 180,
+                  benefitEdges: [{ benefit: { name: 'Epic Crate' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 90, isClaimed: false }
+                }
+              ]
+            }
+          ],
+          gameEventDrops: []
+        }
+      }
+    }, 'both', nowMs);
+    assert('GQL inventory mapper computes claimed/ready/inProgress & minutes accurately',
+      invGql.ok &&
+      invGql.result.targetFound &&
+      invGql.result.completedDropCount === 2 &&
+      invGql.result.totalDropCount === 3 &&
+      invGql.result.readyToClaimCount === 1 &&
+      invGql.result.inProgressDropCount === 1 &&
+      invGql.result.maxProgressPct === 50 &&
+      invGql.result.eftInProgress &&
+      invGql.result.inProgressDrops[0].includes('90/180분')
+    );
+
+    const streamGql = mapGqlGameStreamsResponse({
+      game: {
+        streams: {
+          edges: [
+            { node: { viewersCount: 9000, broadcaster: { login: 'NoTagBig' }, freeformTags: [{ name: 'English' }] } },
+            { node: { viewersCount: 4000, broadcaster: { login: 'DropMid' }, freeformTags: [{ name: 'DropsEnabled' }] } },
+            { node: { viewersCount: 8000, broadcaster: { login: 'DropTopJP' }, freeformTags: [{ name: 'Drops有効' }] } }
+          ]
+        }
+      }
+    });
+    assert('GQL game streams mapper prioritizes DropsEnabled/Drops有効 tags sorted by viewers',
+      streamGql.ok &&
+      JSON.stringify(streamGql.channels) === JSON.stringify(['droptopjp', 'dropmid', 'notagbig'])
+    );
+
+    // 10. Regression tests from full audit
+    const hydrated = extractTabSetsFromSessionRules(buildDnrRulesForTabs([55, 77], [88]));
+    assert('DNR extractTabSetsFromSessionRules recovers stealth and claim tab IDs after SW sleep',
+      JSON.stringify(hydrated.stealthTabIds) === JSON.stringify([55, 77]) &&
+      JSON.stringify(hydrated.claimTabIds) === JSON.stringify([88])
+    );
+
+    const invPaidAndAllow = mapGqlInventoryResponse({
+      currentUser: {
+        id: '123',
+        inventory: {
+          dropCampaignsInProgress: [
+            {
+              id: 'c_paid_mix',
+              name: 'Free + Paid Tarkov Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-28T00:00:00Z',
+              endAt: '2026-12-29T00:00:00Z',
+              game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' },
+              self: { isAccountConnected: true },
+              allow: { isEnabled: true, channels: [{ name: 'Pestily' }, { name: 'WillerZ' }] },
+              timeBasedDrops: [
+                {
+                  id: 'free_watch',
+                  name: 'Free Watch Drop',
+                  requiredMinutesWatched: 60,
+                  requiredSubs: 0,
+                  benefitEdges: [{ benefit: { name: 'Free Crate' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 30, isClaimed: false }
+                },
+                {
+                  id: 'paid_sub_only',
+                  name: 'Paid 5 Subs Menu',
+                  requiredMinutesWatched: 0,
+                  requiredSubs: 5,
+                  benefitEdges: [{ benefit: { name: 'Paid Menu' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 0, isClaimed: false }
+                }
+              ]
+            },
+            {
+              id: 'c_arena_global',
+              name: 'Global Arena Drops',
+              status: 'ACTIVE',
+              startAt: '2026-12-28T00:00:00Z',
+              endAt: '2026-12-29T00:00:00Z',
+              game: { slug: 'escape-from-tarkov-arena', displayName: 'Escape from Tarkov: Arena' },
+              self: { isAccountConnected: true },
+              allow: { isEnabled: true, channels: null },
+              timeBasedDrops: [
+                {
+                  id: 'arena_watch',
+                  name: 'Arena Crate',
+                  requiredMinutesWatched: 60,
+                  requiredSubs: 0,
+                  benefitEdges: [{ benefit: { name: 'Arena Box' } }],
+                  self: { dropInstanceID: '', currentMinutesWatched: 15, isClaimed: false }
+                }
+              ]
+            }
+          ],
+          gameEventDrops: []
+        }
+      }
+    }, 'both', nowMs);
+    assert('Paid sub-only drop (requiredSubs > 0, 0 min) is excluded from totalDropCount',
+      invPaidAndAllow.ok &&
+      invPaidAndAllow.result.totalDropCount === 2 &&
+      invPaidAndAllow.result.inProgressDropCount === 2
+    );
+    assert('Restricted campaign populates allowedChannelsByGame while global campaign stays unrestricted',
+      JSON.stringify(invPaidAndAllow.result.allowedChannelsByGame.eft) === JSON.stringify(['pestily', 'willerz']) &&
+      invPaidAndAllow.result.allowedChannelsByGame.arena.length === 0
+    );
+
+    const passed = results.filter((r) => r.ok).length;
+    const failed = results.length - passed;
+    const outEl = document.getElementById('out');
+    outEl.innerHTML =
+      results.map((r) => `<span class="${r.ok ? 'pass' : 'fail'}">${r.line}</span>`).join('\n') +
+      `\n\nSUMMARY: ${passed}/${results.length} passed, ${failed} failed`;
+    document.title = failed === 0 ? `ALL_PASS_${passed}` : `FAIL_${failed}`;
+  </script>
+</body>
+</html>

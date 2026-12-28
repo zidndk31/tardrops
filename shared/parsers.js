@@ -1,0 +1,262 @@
+import { ServiceMode, Timing, getTargetGame } from './constants.js';
+
+export function classifyGame(href, text) {
+  const h = String(href || '').toLowerCase();
+  const t = String(text || '').toLowerCase();
+  if (
+    h.includes('escape-from-tarkov-arena') ||
+    /tarkov\s*[:\-]?\s*arena|타르코프\s*[:\-]?\s*아레나/.test(t)
+  ) {
+    return 'arena';
+  }
+  if (
+    h.includes('escape-from-tarkov') ||
+    /escape\s*from\s*tarkov|이스케이프\s*프롬\s*타르코프|\btarkov\b/.test(t)
+  ) {
+    return 'eft';
+  }
+  return 'other';
+}
+
+export function matchesMode(gameKey, mode) {
+  if (mode === 'both') return gameKey === 'eft' || gameKey === 'arena';
+  return gameKey === mode;
+}
+
+export function parsePreferredStreamers(raw) {
+  if (!raw) return [];
+  const seen = new Set();
+  const out = [];
+  for (const token of String(raw).split(/[,\n\s]+/)) {
+    const clean = token.trim().toLowerCase().replace(/^@/, '');
+    if (/^[a-z0-9_]{2,30}$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export function formatChannelDisplay(channel, gameKey) {
+  const tag = gameKey === 'arena' ? '[아레나]' : '[본편]';
+  return `${tag} ${channel}`;
+}
+
+export function formatTimeOffset(offsetMs = 0, nowMs = Date.now()) {
+  const d = new Date(nowMs + offsetMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatLogTimestamp(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function pruneCooldowns(cooldowns, nowMs = Date.now()) {
+  const next = {};
+  for (const [k, until] of Object.entries(cooldowns || {})) {
+    if (typeof until === 'number' && until > nowMs) {
+      next[k] = until;
+    }
+  }
+  return next;
+}
+
+export function isOnCooldown(cooldowns, channel, nowMs = Date.now()) {
+  if (!channel) return false;
+  const key = String(channel).toLowerCase();
+  const until = cooldowns?.[key];
+  return typeof until === 'number' && nowMs < until;
+}
+
+export function putChannelCooldown(
+  cooldowns,
+  channel,
+  nowMs = Date.now(),
+  durationMs = Timing.CHANNEL_COOLDOWN_MS
+) {
+  const next = pruneCooldowns(cooldowns, nowMs);
+  if (channel) {
+    next[String(channel).toLowerCase()] = nowMs + durationMs;
+  }
+  return next;
+}
+
+export function isTransientEmptyInventoryScan(scan) {
+  if (!scan) return true;
+  return (
+    !scan.targetFound &&
+    (scan.totalDropCount || 0) === 0 &&
+    (scan.readyToClaimCount || 0) === 0 &&
+    (scan.inProgressDropCount || 0) === 0
+  );
+}
+
+/**
+ * Evaluates whether all target drops are completed using the same
+ * 2-consecutive-check & peakTotalDropCount guard from DropsForegroundService.kt.
+ */
+export function evaluateAllCompleted({
+  targetFound,
+  inProgressCount,
+  eftInProgress,
+  arenaInProgress,
+  finalReadyCount,
+  effectiveTotal,
+  rawTotal,
+  peakTotalDropCount,
+  claimedCount,
+  prevStreak
+}) {
+  const looksAllCompleted =
+    Boolean(targetFound) &&
+    inProgressCount === 0 &&
+    !eftInProgress &&
+    !arenaInProgress &&
+    (finalReadyCount > 0 || effectiveTotal > 0) &&
+    (peakTotalDropCount === 0 ||
+      rawTotal >= peakTotalDropCount ||
+      claimedCount >= peakTotalDropCount);
+
+  const nextStreak = looksAllCompleted ? (prevStreak || 0) + 1 : 0;
+  const allCompletedNow = looksAllCompleted && nextStreak >= 2;
+  return { looksAllCompleted, nextStreak, allCompletedNow };
+}
+
+export function buildProgressText({
+  effectiveTotal,
+  effectiveCompleted,
+  inProgressCount,
+  finalReadyCount,
+  readyNames,
+  summaries,
+  targetFound,
+  targetGamePref
+}) {
+  const targetGame = getTargetGame(targetGamePref);
+  const lines = [];
+
+  if (effectiveTotal > 0) {
+    let header = `진행 현황: 총 ${effectiveTotal}개 중 ${effectiveCompleted}개 달성`;
+    if (inProgressCount > 0) header += ` (${inProgressCount}개 남음)`;
+    if (finalReadyCount > 0) header += ` · 수령 대기 ${finalReadyCount}개`;
+    lines.push(header);
+  }
+
+  if (finalReadyCount > 0) {
+    const preview = readyNames.slice(0, 3).join(', ');
+    const extra = finalReadyCount > 3 ? ` 외 ${finalReadyCount - 3}개` : '';
+    lines.push(`수령 대기: ${preview}${extra}`);
+  }
+
+  if (Array.isArray(summaries) && summaries.length > 0) {
+    for (const item of summaries.slice(0, 4)) {
+      lines.push(`• ${item}`);
+    }
+  } else if (finalReadyCount === 0 && effectiveTotal === 0) {
+    lines.push(
+      targetFound
+        ? `[${targetGame.shortBadge}] 드롭스 진행률 집계 중`
+        : `진행 중인 [${targetGame.shortBadge}] 드롭스 없음`
+    );
+  }
+
+  return lines.join('\n');
+}
+
+export function buildPerfSummary({
+  videoHeight = 160,
+  chatCollapsed = true,
+  blockedChatWsCount = 0,
+  dnrActive = false
+}) {
+  const chatTag =
+    blockedChatWsCount > 0
+      ? `채팅 WS 차단(${blockedChatWsCount})`
+      : chatCollapsed
+        ? '채팅 접힘'
+        : '채팅 정리 대기';
+  const dnrTag = dnrActive ? '리소스 차단 활성' : '기본 모드';
+  return `${videoHeight}p 탭 음소거 · ${chatTag} · ${dnrTag}`;
+}
+
+export function buildBadgeSpec(status) {
+  if (!status || status.mode === ServiceMode.IDLE) {
+    return { text: '', color: '#6E7785', textColor: '#FFFFFF' };
+  }
+  if (status.needsLogin) {
+    return { text: '인증', color: '#F85149', textColor: '#FFFFFF' };
+  }
+  if (status.mode === ServiceMode.CHECKING) {
+    return { text: '...', color: '#D4A853', textColor: '#0E1014' };
+  }
+  if (status.mode === ServiceMode.WAITING_FOR_DROPS) {
+    if (status.allDropsCompleted) {
+      if (status.readyToClaimCount > 0) {
+        return {
+          text: `!${Math.min(status.readyToClaimCount, 99)}`,
+          color: '#D4A853',
+          textColor: '#0E1014'
+        };
+      }
+      return { text: '완료', color: '#3FB950', textColor: '#0E1014' };
+    }
+    return { text: '대기', color: '#D4A853', textColor: '#0E1014' };
+  }
+
+  // WATCHING
+  if (status.readyToClaimCount > 0) {
+    return {
+      text: `!${Math.min(status.readyToClaimCount, 99)}`,
+      color: '#D4A853',
+      textColor: '#0E1014'
+    };
+  }
+  if (status.totalDropCount > 0) {
+    return {
+      text: `${status.completedDropCount}/${status.totalDropCount}`,
+      color: '#3FB950',
+      textColor: '#0E1014'
+    };
+  }
+  return { text: 'ON', color: '#3FB950', textColor: '#0E1014' };
+}
+
+export function buildTooltipText(status, runtime, prefs) {
+  const target = getTargetGame(prefs?.targetGame);
+  if (!status || status.mode === ServiceMode.IDLE) {
+    return `타르코프 드롭스 · 중지됨 (${target.shortBadge})`;
+  }
+  if (status.needsLogin) {
+    return '타르코프 드롭스 · 트위치 재로그인 필요';
+  }
+  if (status.mode === ServiceMode.CHECKING) {
+    return `타르코프 드롭스 · 캠페인 확인 중 (${target.shortBadge})`;
+  }
+  if (status.mode === ServiceMode.WAITING_FOR_DROPS) {
+    const timePart = runtime?.nextCheckTimeStr ? `다음 확인 ${runtime.nextCheckTimeStr}` : '10분 간격 확인';
+    if (status.allDropsCompleted) {
+      const ratio =
+        status.totalDropCount > 0
+          ? `${status.completedDropCount}/${status.totalDropCount}개`
+          : '완료';
+      const readyPart =
+        status.readyToClaimCount > 0 ? ` · 수령 대기 ${status.readyToClaimCount}개` : '';
+      return `타르코프 드롭스 · 전체 달성 (${ratio}${readyPart})\n시청 중단 · ${timePart}`;
+    }
+    return `타르코프 드롭스 · 대기 중 (${target.shortBadge})\n방송 OFF · ${timePart}`;
+  }
+
+  const ratioPart =
+    status.totalDropCount > 0
+      ? `달성 ${status.completedDropCount}/${status.totalDropCount}개`
+      : '진행률 확인 중';
+  const readyPart =
+    status.readyToClaimCount > 0 ? ` · 수령 대기 ${status.readyToClaimCount}개` : '';
+  return `시청 중 · ${status.currentChannel} (${runtime?.lastVideoHeight || 160}p 음소거)\n${ratioPart}${readyPart}\n${status.playerState}`;
+}

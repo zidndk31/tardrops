@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>타르코프 드롭스</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="header">
+      <div class="header-left">
+        <div class="brand-row">
+          <img src="../icons/icon32.png" alt="" class="brand-icon" width="18" height="18" />
+          <h1 class="brand-title">타르코프 드롭스</h1>
+        </div>
+        <div class="auth-row">
+          <span id="authDot" class="auth-dot auth-warn"></span>
+          <span id="authText" class="auth-text">로그인 확인 중...</span>
+          <button id="btnLogin" type="button" class="link-btn hidden">로그인</button>
+        </div>
+      </div>
+      <span id="serviceBadge" class="badge badge-idle">중지됨</span>
+    </header>
+
+    <!-- Control Card -->
+    <section class="card">
+      <div class="segmented" role="radiogroup" aria-label="대상 게임 선택">
+        <button type="button" class="seg-btn active" data-game="both">본편 + 아레나</button>
+        <button type="button" class="seg-btn" data-game="eft">본편만</button>
+        <button type="button" class="seg-btn" data-game="arena">아레나만</button>
+      </div>
+
+      <button id="btnToggle" type="button" class="btn-primary">자동 실행 시작</button>
+
+      <div class="btn-row">
+        <button id="btnCheckNow" type="button" class="btn-outline" disabled>상태 즉시 확인</button>
+        <button id="btnSwitchChannel" type="button" class="btn-outline" disabled>다른 방송 전환</button>
+      </div>
+    </section>
+
+    <!-- Live Status & Drops Card -->
+    <section class="card">
+      <div class="card-title-row">
+        <span id="statusCardTitle" class="card-title">실시간 현황 · 본편+아레나</span>
+        <span id="playerStateChip" class="state-chip">대기 중</span>
+      </div>
+
+      <div class="metrics-row">
+        <div class="metric-col">
+          <span class="metric-label">시청 채널</span>
+          <button id="btnCurrentChannel" type="button" class="channel-btn" title="시청 탭으로 이동" disabled>-</button>
+        </div>
+        <button id="btnReadyMetric" type="button" class="metric-col metric-right metric-clickable" title="달성 목록 보기">
+          <span class="metric-label">달성 현황</span>
+          <div class="metric-value-row">
+            <span id="readyCount" class="metric-value muted">0개</span>
+            <span id="readySubBadge" class="sub-badge hidden"></span>
+          </div>
+        </button>
+      </div>
+
+      <div id="progressBarWrap" class="progress-wrap hidden">
+        <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
+      </div>
+
+      <div id="dropProgress" class="progress-box">진행 중인 드롭스 없음</div>
+
+      <!-- Claim Actions -->
+      <div class="claim-row">
+        <button id="btnClaimDrops" type="button" class="btn-claim">지금 수령하기</button>
+        <button id="btnShowList" type="button" class="btn-sm">달성 목록</button>
+        <button id="btnOpenInventory" type="button" class="btn-sm" title="트위치 인벤토리 탭 열기">인벤토리</button>
+      </div>
+
+      <div id="claimFeedback" class="claim-feedback hidden"></div>
+
+      <div class="perf-bar">
+        <span class="perf-label">최적화</span>
+        <span id="perfStats" class="perf-value">-</span>
+      </div>
+    </section>
+
+    <!-- Compact Footer Card: Preferred Streamers + Logs Modal Trigger -->
+    <section class="card card-compact">
+      <div class="inline-field">
+        <label class="inline-label" for="inputStreamers">선호 스트리머</label>
+        <input
+          id="inputStreamers"
+          type="text"
+          class="text-input"
+          placeholder="선택 · 쉼표 구분 (예: pestily, lvndmark)"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+      <div class="footer-divider"></div>
+      <div class="log-header">
+        <button id="btnToggleLogs" type="button" class="log-toggle-btn">
+          <span id="logHeaderText">실행 로그 (0건)</span>
+          <span class="chevron">보기 ▸</span>
+        </button>
+        <button id="btnClearLogs" type="button" class="link-btn">지우기</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Drop List Modal -->
+  <div id="listModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modalTitle" class="modal-title">드롭스 목록</h2>
+        <button id="btnCloseModal" type="button" class="modal-close" aria-label="닫기">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btnModalClaim" type="button" class="btn-claim">지금 수령하기</button>
+        <button id="btnModalOpenInv" type="button" class="btn-sm">트위치 열기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Logs Modal (keeps outer popup height 100% scrollbar-free) -->
+  <div id="logModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="logModalTitle" class="modal-title">실행 로그</h2>
+        <div class="modal-header-actions">
+          <button id="btnModalClearLogs" type="button" class="link-btn">지우기</button>
+          <button id="btnCloseLogModal" type="button" class="modal-close" aria-label="닫기">✕</button>
+        </div>
+      </div>
+      <pre id="logViewer" class="log-viewer">기록된 로그가 없습니다.</pre>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
