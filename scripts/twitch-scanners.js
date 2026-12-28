@@ -57,6 +57,7 @@ export function checkStreamHealthFn(targetMode) {
     currentChannelSlug: parsedSlug && !reservedRoutes.has(parsedSlug) ? parsedSlug : '',
     loggedOut: false,
     offline: false,
+    offlineElementFound: false,
     isTargetGame: true,
     detectedGame: 'unknown',
     hasVideo: false,
@@ -131,22 +132,39 @@ export function checkStreamHealthFn(targetMode) {
       }
     }
 
-    // 6) Check live/offline indicators
-    const offlineEl = document.querySelector(
-      '.channel-status-info--offline, [data-a-target="home-offline-carousel"]'
-    );
-    const liveBadge = document.querySelector(
-      '.live-indicator-container, [data-a-target="player-overlay-live-indicator"], .tw-channel-status-text-indicator'
-    );
-    if (offlineEl) {
+    // 6) Check live/offline indicators (strictly scoped to <main> so left-sidebar live channels never interfere)
+    const mainEl = document.querySelector('main') || document.body;
+    const mainText = mainEl && mainEl.innerText ? mainEl.innerText : '';
+    const offlineEl = mainEl
+      ? mainEl.querySelector(
+          '.channel-status-info--offline, .home-offline-hero, [data-a-target="home-offline-hero"], [data-a-target="home-offline-carousel"], [data-a-target="offline-embeds-overlay"]'
+        )
+      : null;
+    const liveBadge = mainEl
+      ? mainEl.querySelector(
+          '.live-indicator-container, [data-a-target="player-overlay-live-indicator"], .tw-channel-status-text-indicator, [data-a-target="animated-channel-viewers-count"]'
+        )
+      : null;
+    const pathNow = location.pathname || '';
+    const nonLiveRoute =
+      /^\/videos\/\d+/i.test(pathNow) ||
+      /^\/[a-zA-Z0-9_]{2,30}\/(home|videos|clips|schedule|about)\b/i.test(pathNow);
+
+    result.offlineElementFound = Boolean(offlineEl) || nonLiveRoute;
+    if (result.offlineElementFound) {
       result.offline = true;
-    } else if (!liveBadge && /오프라인|is offline|currently offline/i.test(bodyText.slice(0, 1500))) {
+    } else if (
+      !liveBadge &&
+      /(현재\s*오프라인|오프라인\s*상태|생방송이\s*아닙니다|is\s+offline|currently\s+offline)/i.test(
+        mainText.slice(0, 2000)
+      )
+    ) {
       result.offline = true;
     }
 
-    // 7) Verify streamer is playing matching Tarkov game (ignore Stream Together / guest-star links)
+    // 7) Verify streamer is playing matching Tarkov game (scoped to <main>, ignore Stream Together / guest-star links)
     const gameLinks = Array.from(
-      document.querySelectorAll('a[data-a-target="stream-game-link"]')
+      (mainEl || document).querySelectorAll('a[data-a-target="stream-game-link"]')
     ).filter((a) => {
       const href = (a.getAttribute('href') || '').toLowerCase();
       return href.includes('/directory/category/') || href.includes('/directory/game/');
@@ -169,7 +187,9 @@ export function checkStreamHealthFn(targetMode) {
 
     // 8) Inspect active video element (handles multi-<video> DOM during ad breaks/raids),
     //    keep low unmuted volume (Chrome tab itself is muted), & enforce 160p
-    const allVideos = Array.from(document.querySelectorAll('video'));
+    const mainVideos = mainEl ? Array.from(mainEl.querySelectorAll('video')) : [];
+    const allVideos =
+      mainVideos.length > 0 ? mainVideos : Array.from(document.querySelectorAll('video'));
     for (const v of allVideos) {
       try {
         if (v.volume > 0.05) v.volume = 0.01;

@@ -10,6 +10,7 @@ import {
   buildPerfSummary,
   buildProgressText,
   evaluateAllCompleted,
+  extractChannelSlugFromUrl,
   formatChannelDisplay,
   formatTimeOffset,
   isOnCooldown,
@@ -66,6 +67,7 @@ const inventoryMutex = createMutex();
 const campaignMutex = createMutex();
 const claimMutex = createMutex();
 let cachedWatchTabId = null;
+let isSwitchingChannel = false;
 
 async function refreshBadge() {
   const { status, runtime, prefs } = await getAllState();
@@ -81,8 +83,42 @@ async function clearAllAlarms() {
   ]);
 }
 
-function scheduleAlarm(name, delayInMinutes) {
-  return chrome.alarms.create(name, { delayInMinutes: Math.max(0.5, delayInMinutes) });
+function scheduleAlarm(name, delayInMinutes, periodInMinutes = delayInMinutes) {
+  const delay = Math.max(0.5, Number(delayInMinutes) || 1);
+  const period = Math.max(0.5, Number(periodInMinutes) || delay);
+  return chrome.alarms.create(name, {
+    delayInMinutes: delay,
+    periodInMinutes: period
+  });
+}
+
+async function ensureActiveAlarms() {
+  const { status, runtime } = await getAllState();
+  if (status.mode === ServiceMode.WATCHING) {
+    const [healthAlarm, invAlarm] = await Promise.all([
+      chrome.alarms.get(Alarms.HEALTH_CHECK),
+      chrome.alarms.get(Alarms.INVENTORY_CHECK)
+    ]);
+    if (!healthAlarm) {
+      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN, Timing.HEALTH_STEADY_MIN);
+      checkWatchHealth().catch(() => {});
+    }
+    if (!invAlarm) {
+      await scheduleAlarm(
+        Alarms.INVENTORY_CHECK,
+        Timing.INVENTORY_FIRST_CHECK_MIN,
+        runtime.currentInventoryIntervalMin || Timing.INVENTORY_NORMAL_MIN
+      );
+    }
+  } else if (status.mode === ServiceMode.WAITING_FOR_DROPS) {
+    const targetAlarm = runtime.pausedAfterAllDropsCompleted
+      ? Alarms.ALL_DONE_POLL
+      : Alarms.CAMPAIGN_POLL;
+    const existing = await chrome.alarms.get(targetAlarm);
+    if (!existing) {
+      await scheduleAlarm(targetAlarm, Timing.CAMPAIGN_POLL_MIN, Timing.CAMPAIGN_POLL_MIN);
+    }
+  }
 }
 
 async function syncAuthStatus() {
@@ -308,6 +344,7 @@ async function checkTarkovCampaignNow({ manual = false } = {}) {
   return campaignMutex.withLock(async () => {
     const status = await getStatus();
     if (status.mode !== ServiceMode.CHECKING && status.mode !== ServiceMode.WAITING_FOR_DROPS) {
+      await chrome.alarms.clear(Alarms.CAMPAIGN_POLL);
       return;
     }
 
@@ -454,6 +491,12 @@ async function enterWatchingMode() {
   });
   await refreshBadge();
 
+  // Guarantee periodic inventory alarm exists before kicking off immediate GQL scan
+  await scheduleAlarm(
+    Alarms.INVENTORY_CHECK,
+    Timing.INVENTORY_NORMAL_MIN,
+    Timing.INVENTORY_NORMAL_MIN
+  );
   // Populate drop counts immediately via zero-tab GQL instead of waiting 30s for first alarm
   checkInventoryNow({ manual: false }).catch(() => {});
   await findAndOpenTargetChannel();
@@ -476,7 +519,9 @@ async function scanDirectoryForChannelsDom(tabId, url) {
 }
 
 async function findAndOpenTargetChannel() {
-  return watchMutex.withLock(async () => {
+  isSwitchingChannel = true;
+  try {
+    return await watchMutex.withLock(async () => {
     const { status, runtime, prefs } = await getAllState();
     if (status.mode !== ServiceMode.WATCHING) return;
 
@@ -630,7 +675,10 @@ async function findAndOpenTargetChannel() {
       return;
     }
     await activateChannel(watchTabId, chosenChannel, chosenGameKey, cooldowns);
-  });
+    });
+  } finally {
+    isSwitchingChannel = false;
+  }
 }
 
 async function activateChannel(watchTabId, channel, gameKey, cooldowns) {
@@ -662,152 +710,239 @@ async function activateChannel(watchTabId, channel, gameKey, cooldowns) {
       dnrActive: true
     })
   });
-  await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN);
+  await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN, Timing.HEALTH_STEADY_MIN);
   await refreshBadge();
 }
 
 async function checkWatchHealth() {
+  if (isSwitchingChannel) return;
   let shouldSwitchNow = false;
 
   await watchMutex.withLock(async () => {
+    if (isSwitchingChannel) return;
     const { status, runtime, prefs } = await getAllState();
-    if (status.mode !== ServiceMode.WATCHING) return;
-
-    const auth = await syncAuthStatus();
-    if (!auth.loggedIn) {
-      await handleLoginExpired();
-      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN);
+    if (status.mode !== ServiceMode.WATCHING) {
+      await chrome.alarms.clear(Alarms.HEALTH_CHECK);
       return;
     }
 
-    if (!runtime.activeChannel || !(await isTabAlive(runtime.watchTabId))) {
-      shouldSwitchNow = true;
-      return;
-    }
-
+    let scheduledNext = false;
     try {
-      await chrome.tabs.update(runtime.watchTabId, { muted: true, autoDiscardable: false });
-    } catch (_) {}
+      const auth = await syncAuthStatus();
+      if (!auth.loggedIn) {
+        await handleLoginExpired();
+        await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN, Timing.HEALTH_STEADY_MIN);
+        scheduledNext = true;
+        return;
+      }
 
-    const targetGame = getTargetGame(prefs.targetGame);
-    const health = await execInTab(runtime.watchTabId, checkStreamHealthFn, [targetGame.jsMode]);
-    if (!health) {
-      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN);
-      return;
-    }
+      let watchTab = null;
+      if (Number.isInteger(runtime.watchTabId) && runtime.watchTabId > 0) {
+        try {
+          watchTab = await chrome.tabs.get(runtime.watchTabId);
+        } catch (_) {
+          watchTab = null;
+        }
+      }
+      if (!runtime.activeChannel || !watchTab) {
+        shouldSwitchNow = true;
+        isSwitchingChannel = true;
+        return;
+      }
 
-    if (health.loggedOut) {
-      await handleLoginExpired();
-      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN);
-      return;
-    }
+      try {
+        await chrome.tabs.update(runtime.watchTabId, { muted: true, autoDiscardable: false });
+      } catch (_) {}
 
-    let channel = runtime.activeChannel;
-    if (
-      health.currentChannelSlug &&
-      health.currentChannelSlug !== channel
-    ) {
-      await appendLog(`레이드/채널 이동 감지 (${channel} -> ${health.currentChannelSlug})`);
-      channel = health.currentChannelSlug;
-      await updateRuntime({ activeChannel: channel });
-    }
-    const gameKey =
-      health.detectedGame === 'eft' || health.detectedGame === 'arena'
-        ? health.detectedGame
-        : runtime.activeChannelGameKey;
-    const videoHeight = health.videoHeight > 0 ? health.videoHeight : runtime.lastVideoHeight;
-    const chatCollapsed = Boolean(health.chatCollapsed);
+      const targetGame = getTargetGame(prefs.targetGame);
+      const health = await execInTab(runtime.watchTabId, checkStreamHealthFn, [targetGame.jsMode]);
 
-    if (health.qualityDowngradeTriggered) {
-      await appendLog(`화질 하향: ${health.videoHeight}p -> 160p`);
-    }
+      let channel = runtime.activeChannel;
+      let raidedFrom = '';
+      const detectedSlug =
+        health?.currentChannelSlug || extractChannelSlugFromUrl(watchTab.url);
+      if (detectedSlug && detectedSlug !== channel) {
+        raidedFrom = channel;
+        await appendLog(`레이드/채널 이동 감지 (${channel} -> ${detectedSlug})`);
+        channel = detectedSlug;
+        await updateRuntime({ activeChannel: channel, lastVideoTime: -1, stallCount: 0 });
+      }
 
-    const triggerSwitch = async (reasonMsg) => {
-      await appendLog(reasonMsg);
-      const nextCooldowns = putChannelCooldown(runtime.channelCooldowns, channel);
-      await updateRuntime({
-        activeChannel: null,
-        isHealthyStreaming: false,
-        stallCount: 0,
-        channelCooldowns: nextCooldowns
+      const triggerSwitch = async (reasonMsg) => {
+        await appendLog(reasonMsg);
+        let nextCooldowns = putChannelCooldown(runtime.channelCooldowns, channel);
+        if (raidedFrom && raidedFrom !== channel) {
+          nextCooldowns = putChannelCooldown(nextCooldowns, raidedFrom);
+        }
+        await updateRuntime({
+          activeChannel: null,
+          isHealthyStreaming: false,
+          stallCount: 0,
+          channelCooldowns: nextCooldowns
+        });
+        shouldSwitchNow = true;
+        isSwitchingChannel = true;
+      };
+
+      // Authoritative read-only GQL live & game check (immune to offline trailers, VOD autoplay, sidebar badges)
+      const gqlLive = await checkPreferredStreamerGql(channel, targetGame.jsMode, auth.token);
+      if (gqlLive.ok) {
+        if (!gqlLive.live) {
+          await triggerSwitch(`방송 종료 감지 (${channel}) -> 채널 전환`);
+          return;
+        }
+        if (!gqlLive.isTargetGame) {
+          const gLabel = gqlLive.gameName ? ` · ${gqlLive.gameName}` : '';
+          await triggerSwitch(`게임 변경 감지 (${channel}${gLabel}) -> 채널 전환`);
+          return;
+        }
+        if (raidedFrom) {
+          const allowedList = runtime.allowedChannelsByGame?.[gqlLive.gameKey] || [];
+          if (allowedList.length > 0 && !allowedList.includes(channel)) {
+            await triggerSwitch(`드롭스 미대상 채널로 이동 (${channel}) -> 채널 전환`);
+            return;
+          }
+        }
+      }
+
+      if (!health) {
+        const nextStall = (runtime.stallCount || 0) + 1;
+        await updateRuntime({ stallCount: nextStall, isHealthyStreaming: false });
+        if (nextStall >= 3) {
+          await triggerSwitch(`시청 탭 응답 없음 (${channel}) -> 채널 전환`);
+        } else {
+          await updateStatus({
+            playerState: `탭 응답 확인 중 (${nextStall}/3)`
+          });
+          await scheduleAlarm(
+            Alarms.HEALTH_CHECK,
+            Timing.HEALTH_RECOVER_MIN,
+            Timing.HEALTH_STEADY_MIN
+          );
+          scheduledNext = true;
+          await refreshBadge();
+        }
+        return;
+      }
+
+      if (health.loggedOut) {
+        await handleLoginExpired();
+        await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN, Timing.HEALTH_STEADY_MIN);
+        scheduledNext = true;
+        return;
+      }
+
+      const gameKey =
+        gqlLive.ok && (gqlLive.gameKey === 'eft' || gqlLive.gameKey === 'arena')
+          ? gqlLive.gameKey
+          : health.detectedGame === 'eft' || health.detectedGame === 'arena'
+            ? health.detectedGame
+            : runtime.activeChannelGameKey;
+      const videoHeight = health.videoHeight > 0 ? health.videoHeight : runtime.lastVideoHeight;
+      const chatCollapsed = Boolean(health.chatCollapsed);
+
+      if (health.qualityDowngradeTriggered) {
+        await appendLog(`화질 하향: ${health.videoHeight}p -> 160p`);
+      }
+
+      const domOffline = gqlLive.ok ? Boolean(health.offlineElementFound) : Boolean(health.offline);
+      if (domOffline) {
+        await triggerSwitch(`방송 종료 (${channel}) -> 채널 전환`);
+        return;
+      }
+      if (!gqlLive.ok && !health.isTargetGame) {
+        await triggerSwitch(`게임 변경 (${channel}) -> 채널 전환`);
+        return;
+      }
+      if (health.playerError) {
+        await triggerSwitch(`플레이어 오류 (${channel}) -> 채널 전환`);
+        return;
+      }
+
+      const validTime = Number.isFinite(health.currentTime) && health.currentTime > 0;
+      const prevTime = raidedFrom ? -1 : runtime.lastVideoTime;
+      const progressed =
+        health.hasVideo &&
+        health.readyState >= 2 &&
+        !health.paused &&
+        validTime &&
+        (prevTime < 0 || Math.abs(health.currentTime - prevTime) > 0.2);
+
+      const display = formatChannelDisplay(channel, gameKey);
+      const perfStatsText = buildPerfSummary({
+        videoHeight,
+        chatCollapsed,
+        blockedChatWsCount: runtime.blockedChatWsCount,
+        dnrActive: runtime.dnrActive
       });
-      shouldSwitchNow = true;
-    };
 
-    if (health.offline) {
-      await triggerSwitch(`방송 종료 (${channel}) -> 채널 전환`);
-      return;
-    }
-    if (!health.isTargetGame) {
-      await triggerSwitch(`게임 변경 (${channel}) -> 채널 전환`);
-      return;
-    }
-    if (health.playerError) {
-      await triggerSwitch(`플레이어 오류 (${channel}) -> 채널 전환`);
-      return;
-    }
-
-    const validTime = Number.isFinite(health.currentTime) && health.currentTime > 0;
-    const progressed =
-      health.hasVideo &&
-      health.readyState >= 2 &&
-      !health.paused &&
-      validTime &&
-      (runtime.lastVideoTime < 0 || Math.abs(health.currentTime - runtime.lastVideoTime) > 0.2);
-
-    const display = formatChannelDisplay(channel, gameKey);
-    const perfStatsText = buildPerfSummary({
-      videoHeight,
-      chatCollapsed,
-      blockedChatWsCount: runtime.blockedChatWsCount,
-      dnrActive: runtime.dnrActive
-    });
-
-    if (progressed) {
-      await updateRuntime({
-        activeChannel: channel,
-        activeChannelGameKey: gameKey,
-        lastVideoTime: health.currentTime,
-        lastVideoHeight: videoHeight,
-        lastChatCollapsed: chatCollapsed,
-        stallCount: 0,
-        isHealthyStreaming: true
-      });
-      await updateStatus({
-        currentChannel: display,
-        playerState: `정상 시청 중 · ${videoHeight}p 탭 음소거`,
-        perfStatsText
-      });
-      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN);
-      await refreshBadge();
-    } else {
-      const nextStall = (runtime.stallCount || 0) + 1;
-      await updateRuntime({
-        activeChannel: channel,
-        activeChannelGameKey: gameKey,
-        lastVideoTime: validTime ? health.currentTime : runtime.lastVideoTime,
-        lastVideoHeight: videoHeight,
-        lastChatCollapsed: chatCollapsed,
-        stallCount: nextStall,
-        isHealthyStreaming: false
-      });
-      await updateStatus({
-        currentChannel: display,
-        playerState: `재생 확인 중 (${nextStall}/3)`,
-        perfStatsText
-      });
-      await refreshBadge();
-
-      if (nextStall >= 3) {
-        await triggerSwitch(`영상 정체 (${channel}) -> 채널 전환`);
+      if (progressed) {
+        await updateRuntime({
+          activeChannel: channel,
+          activeChannelGameKey: gameKey,
+          lastVideoTime: health.currentTime,
+          lastVideoHeight: videoHeight,
+          lastChatCollapsed: chatCollapsed,
+          stallCount: 0,
+          isHealthyStreaming: true
+        });
+        await updateStatus({
+          currentChannel: display,
+          playerState: `정상 시청 중 · ${videoHeight}p 탭 음소거`,
+          perfStatsText
+        });
+        await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN, Timing.HEALTH_STEADY_MIN);
+        scheduledNext = true;
+        await refreshBadge();
       } else {
-        await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN);
+        const nextStall = (raidedFrom ? 0 : runtime.stallCount || 0) + 1;
+        await updateRuntime({
+          activeChannel: channel,
+          activeChannelGameKey: gameKey,
+          lastVideoTime: validTime ? health.currentTime : prevTime,
+          lastVideoHeight: videoHeight,
+          lastChatCollapsed: chatCollapsed,
+          stallCount: nextStall,
+          isHealthyStreaming: false
+        });
+        await updateStatus({
+          currentChannel: display,
+          playerState: `재생 확인 중 (${nextStall}/3)`,
+          perfStatsText
+        });
+        await refreshBadge();
+
+        if (nextStall >= 3) {
+          await triggerSwitch(`영상 정체 (${channel}) -> 채널 전환`);
+        } else {
+          await scheduleAlarm(
+            Alarms.HEALTH_CHECK,
+            Timing.HEALTH_RECOVER_MIN,
+            Timing.HEALTH_STEADY_MIN
+          );
+          scheduledNext = true;
+        }
+      }
+    } finally {
+      if (!shouldSwitchNow && !scheduledNext) {
+        const latest = await getStatus();
+        if (latest.mode === ServiceMode.WATCHING) {
+          await scheduleAlarm(
+            Alarms.HEALTH_CHECK,
+            Timing.HEALTH_RECOVER_MIN,
+            Timing.HEALTH_STEADY_MIN
+          );
+        }
       }
     }
   });
 
   if (shouldSwitchNow) {
-    await findAndOpenTargetChannel();
+    try {
+      await findAndOpenTargetChannel();
+    } finally {
+      isSwitchingChannel = false;
+    }
   }
 }
 
@@ -1013,7 +1148,10 @@ async function checkInventoryNow({ manual = false } = {}) {
 
   await inventoryMutex.withLock(async () => {
     const status = await getStatus();
-    if (status.mode !== ServiceMode.WATCHING) return;
+    if (status.mode !== ServiceMode.WATCHING) {
+      await chrome.alarms.clear(Alarms.INVENTORY_CHECK);
+      return;
+    }
 
     const auth = await syncAuthStatus();
     if (!auth.loggedIn) {
@@ -1129,6 +1267,7 @@ async function checkNewDropsAfterCompletion({ manual = false } = {}) {
   return campaignMutex.withLock(async () => {
     const { status, runtime, prefs } = await getAllState();
     if (status.mode !== ServiceMode.WAITING_FOR_DROPS || !runtime.pausedAfterAllDropsCompleted) {
+      await chrome.alarms.clear(Alarms.ALL_DONE_POLL);
       return;
     }
 
@@ -1446,6 +1585,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message?.type) {
       case Actions.GET_SNAPSHOT: {
         await syncAuthStatus();
+        await ensureActiveAlarms();
         const state = await getAllState();
         await syncActionBadge(state.status, state.runtime, state.prefs);
         return { ok: true, ...state };
@@ -1460,6 +1600,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case Actions.CHECK_NOW: {
         const { status, runtime } = await getAllState();
         if (status.mode === ServiceMode.WATCHING) {
+          checkWatchHealth().catch(() => {});
           checkInventoryNow({ manual: true }).catch(() => {});
           return { ok: true };
         }
@@ -1554,7 +1695,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case Actions.STREAM_ENDED: {
-        const { status, runtime } = await getAllState();
+        if (isSwitchingChannel) return { ok: false };
+        const { status, runtime, prefs } = await getAllState();
         if (status.mode !== ServiceMode.WATCHING) return { ok: false };
         if (!sender?.tab?.id || sender.tab.id !== runtime.watchTabId) return { ok: false };
 
@@ -1564,6 +1706,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         const currentCh = runtime.activeChannel;
         if (!currentCh) return { ok: false };
+
+        // Guard against false video_ended events when pre-roll/mid-roll ads finish while stream is live
+        if (message.reason === 'video_ended') {
+          const auth = await checkTwitchAuth();
+          const targetGame = getTargetGame(prefs.targetGame);
+          const gqlLive = await checkPreferredStreamerGql(currentCh, targetGame.jsMode, auth.token);
+          if (gqlLive.ok && gqlLive.live && gqlLive.isTargetGame) {
+            return { ok: false, ignored: 'still_live' };
+          }
+        }
 
         const nextCooldowns = putChannelCooldown(runtime.channelCooldowns, currentCh);
         await updateRuntime({
@@ -1618,8 +1770,13 @@ async function restoreOnStartup() {
     if (await isTabAlive(runtime.watchTabId)) {
       cachedWatchTabId = runtime.watchTabId;
       await syncWatchTabBlocker(runtime.watchTabId);
-      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN);
-      await scheduleAlarm(Alarms.INVENTORY_CHECK, Timing.INVENTORY_FIRST_CHECK_MIN);
+      await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN, Timing.HEALTH_STEADY_MIN);
+      await scheduleAlarm(
+        Alarms.INVENTORY_CHECK,
+        Timing.INVENTORY_FIRST_CHECK_MIN,
+        runtime.currentInventoryIntervalMin || Timing.INVENTORY_NORMAL_MIN
+      );
+      checkWatchHealth().catch(() => {});
     } else {
       await startUnifiedAutoMode(false);
     }
@@ -1627,7 +1784,7 @@ async function restoreOnStartup() {
     const alarmName = runtime.pausedAfterAllDropsCompleted
       ? Alarms.ALL_DONE_POLL
       : Alarms.CAMPAIGN_POLL;
-    await scheduleAlarm(alarmName, Timing.CAMPAIGN_POLL_MIN);
+    await scheduleAlarm(alarmName, Timing.CAMPAIGN_POLL_MIN, Timing.CAMPAIGN_POLL_MIN);
   } else if (status.mode === ServiceMode.CHECKING) {
     await startUnifiedAutoMode(false);
   }
@@ -1636,10 +1793,7 @@ async function restoreOnStartup() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  sweepOrphanedTempTabs()
-    .then(() => syncAuthStatus())
-    .then(() => refreshBadge())
-    .catch(() => {});
+  restoreOnStartup().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {

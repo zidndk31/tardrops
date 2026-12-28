@@ -461,22 +461,33 @@ export async function fetchLiveChannelsGql(gameKey, authToken = '') {
   return mapGqlGameStreamsResponse(res.data);
 }
 
+/**
+ * Pure mapper: determines whether a Twitch user is currently live and streaming a target game.
+ */
+export function mapGqlUserLiveResponse(data, targetMode) {
+  if (!data || typeof data !== 'object' || !('user' in data)) {
+    return { ok: false, live: false, isTargetGame: false, gameKey: 'other', gameName: '' };
+  }
+  const stream = data.user?.stream;
+  if (!stream || !stream.id) {
+    return { ok: true, live: false, isTargetGame: false, gameKey: 'other', gameName: '' };
+  }
+  const slugHref = stream?.game?.slug ? `/directory/category/${stream.game.slug}` : '';
+  const gameName = String(stream?.game?.displayName || '');
+  const gKey = classifyGame(slugHref, gameName);
+  return {
+    ok: true,
+    live: true,
+    isTargetGame: matchesMode(gKey, targetMode),
+    gameKey: gKey,
+    gameName
+  };
+}
+
 export async function checkPreferredStreamerGql(login, targetMode, authToken = '') {
   const clean = String(login || '').trim().toLowerCase();
   if (!clean) return { ok: false };
   const res = await postGql(QUERY_PREFERRED_USER, { login: clean }, authToken);
   if (!res.ok) return res;
-
-  const stream = res.data?.user?.stream;
-  if (!stream) {
-    return { ok: true, live: false, isTargetGame: false, gameKey: 'other' };
-  }
-  const slugHref = stream?.game?.slug ? `/directory/category/${stream.game.slug}` : '';
-  const gKey = classifyGame(slugHref, stream?.game?.displayName || '');
-  return {
-    ok: true,
-    live: true,
-    isTargetGame: matchesMode(gKey, targetMode),
-    gameKey: gKey === 'arena' ? 'arena' : 'eft'
-  };
+  return mapGqlUserLiveResponse(res.data, targetMode);
 }

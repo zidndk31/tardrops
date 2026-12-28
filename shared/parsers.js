@@ -37,6 +37,40 @@ export function parsePreferredStreamers(raw) {
   return out;
 }
 
+const TWITCH_RESERVED_ROUTES = new Set([
+  'directory',
+  'downloads',
+  'jobs',
+  'turbo',
+  'p',
+  'settings',
+  'drops',
+  'inventory',
+  'subscriptions',
+  'wallet',
+  'login',
+  'signup',
+  'search',
+  'videos',
+  'following',
+  'prime',
+  'bits',
+  'moderator'
+]);
+
+export function extractChannelSlugFromUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    if (!/(^|\.)twitch\.tv$/i.test(u.hostname)) return '';
+    const m = u.pathname.match(/^\/([a-zA-Z0-9_]{2,30})(?:\/)?$/);
+    if (!m) return '';
+    const slug = m[1].toLowerCase();
+    return TWITCH_RESERVED_ROUTES.has(slug) ? '' : slug;
+  } catch (_) {
+    return '';
+  }
+}
+
 export function formatChannelDisplay(channel, gameKey) {
   const tag = gameKey === 'arena' ? '[아레나]' : '[본편]';
   return `${tag} ${channel}`;

@@ -19,6 +19,7 @@
       classifyGame,
       matchesMode,
       parsePreferredStreamers,
+      extractChannelSlugFromUrl,
       formatChannelDisplay,
       isOnCooldown,
       putChannelCooldown,
@@ -36,7 +37,8 @@
     import {
       mapGqlCampaignsResponse,
       mapGqlInventoryResponse,
-      mapGqlGameStreamsResponse
+      mapGqlGameStreamsResponse,
+      mapGqlUserLiveResponse
     } from '../background/twitch-gql.js';
 
     const results = [];
@@ -347,6 +349,43 @@
     assert('Restricted campaign populates allowedChannelsByGame while global campaign stays unrestricted',
       JSON.stringify(invPaidAndAllow.result.allowedChannelsByGame.eft) === JSON.stringify(['pestily', 'willerz']) &&
       invPaidAndAllow.result.allowedChannelsByGame.arena.length === 0
+    );
+
+    // 11. Offline detection & raid URL parsing tests
+    assert('extractChannelSlugFromUrl parses live & raided channel URLs',
+      extractChannelSlugFromUrl('https://www.twitch.tv/LVNDMARK?referrer=raid') === 'lvndmark' &&
+      extractChannelSlugFromUrl('https://www.twitch.tv/sasatikk/') === 'sasatikk'
+    );
+    assert('extractChannelSlugFromUrl ignores reserved, offline subpages, VODs, and external URLs',
+      extractChannelSlugFromUrl('https://www.twitch.tv/sasatikk/home') === '' &&
+      extractChannelSlugFromUrl('https://www.twitch.tv/videos/2969904884') === '' &&
+      extractChannelSlugFromUrl('https://www.twitch.tv/directory/category/escape-from-tarkov') === '' &&
+      extractChannelSlugFromUrl('chrome-error://chromewebdata/') === ''
+    );
+    const liveEft = mapGqlUserLiveResponse(
+      { user: { login: 'sasatikk', stream: { id: '1', viewersCount: 5000, game: { slug: 'escape-from-tarkov', displayName: 'Escape from Tarkov' } } } },
+      'both'
+    );
+    assert('mapGqlUserLiveResponse detects live EFT stream',
+      liveEft.ok && liveEft.live && liveEft.isTargetGame && liveEft.gameKey === 'eft'
+    );
+    const liveWrongGame = mapGqlUserLiveResponse(
+      { user: { login: 'sasatikk', stream: { id: '2', viewersCount: 5000, game: { slug: 'grand-theft-auto-v', displayName: 'Grand Theft Auto V' } } } },
+      'both'
+    );
+    assert('mapGqlUserLiveResponse detects live wrong game switch',
+      liveWrongGame.ok && liveWrongGame.live && !liveWrongGame.isTargetGame && liveWrongGame.gameKey === 'other' && liveWrongGame.gameName === 'Grand Theft Auto V'
+    );
+    const offlineUser = mapGqlUserLiveResponse(
+      { user: { login: 'sasatikk', stream: null } },
+      'both'
+    );
+    assert('mapGqlUserLiveResponse detects offline channel (stream: null)',
+      offlineUser.ok && !offlineUser.live && !offlineUser.isTargetGame
+    );
+    const badGqlUser = mapGqlUserLiveResponse({}, 'both');
+    assert('mapGqlUserLiveResponse returns ok:false on malformed payload so DOM fallback handles it',
+      !badGqlUser.ok
     );
 
     const passed = results.filter((r) => r.ok).length;

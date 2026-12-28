@@ -127,9 +127,18 @@
   const checkOfflineBanner = () => {
     syncSpaRoute();
     if (offlineNotified) return;
+    const pathNow = location.pathname || '';
     if (
-      document.querySelector(
-        '.channel-status-info--offline, [data-a-target="home-offline-carousel"]'
+      /^\/videos\/\d+/i.test(pathNow) ||
+      /^\/[a-zA-Z0-9_]{2,30}\/(home|videos|clips|schedule|about)\b/i.test(pathNow)
+    ) {
+      notifyStreamEnded('non_live_route');
+      return;
+    }
+    const mainEl = document.querySelector('main') || document;
+    if (
+      mainEl.querySelector(
+        '.channel-status-info--offline, .home-offline-hero, [data-a-target="home-offline-hero"], [data-a-target="home-offline-carousel"], [data-a-target="offline-embeds-overlay"]'
       )
     ) {
       notifyStreamEnded('offline_banner');
