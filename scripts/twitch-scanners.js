@@ -186,14 +186,15 @@ export function checkStreamHealthFn(targetMode) {
     }
 
     // 8) Inspect active video element (handles multi-<video> DOM during ad breaks/raids),
-    //    keep low unmuted volume (Chrome tab itself is muted), & enforce 160p
+    //    keep low volume (only unmute when userActivation permits so Chrome never pauses playback), & enforce 160p
     const mainVideos = mainEl ? Array.from(mainEl.querySelectorAll('video')) : [];
     const allVideos =
       mainVideos.length > 0 ? mainVideos : Array.from(document.querySelectorAll('video'));
+    const canUnmute = Boolean(navigator.userActivation && navigator.userActivation.hasBeenActive);
     for (const v of allVideos) {
       try {
         if (v.volume > 0.05) v.volume = 0.01;
-        if (v.muted) v.muted = false;
+        if (v.muted && canUnmute) v.muted = false;
       } catch (_) {}
     }
     const video =
@@ -206,7 +207,16 @@ export function checkStreamHealthFn(targetMode) {
       if (video.paused && !result.offline && !result.playerError) {
         try {
           const p = video.play();
-          if (p && typeof p.catch === 'function') p.catch(() => {});
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {
+              // If Chrome Autoplay Policy blocks unmuted playback, fall back to muted playback
+              try {
+                video.muted = true;
+                const p2 = video.play();
+                if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
+              } catch (_) {}
+            });
+          }
         } catch (_) {}
       }
       result.paused = Boolean(video.paused);

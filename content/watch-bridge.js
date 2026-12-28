@@ -108,7 +108,11 @@
     const enforceSilentVolume = () => {
       try {
         if (m.volume > 0.05) m.volume = 0.01;
-        if (m.muted) m.muted = false;
+        // Only unmute after user activation; otherwise Chrome's Autoplay Policy
+        // blocks unmuting, logs an extension error, and pauses the video element.
+        if (m.muted && navigator.userActivation?.hasBeenActive) {
+          m.muted = false;
+        }
       } catch (_) {}
     };
     enforceSilentVolume();
