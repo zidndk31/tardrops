@@ -14,7 +14,7 @@
   <h2>Tarkov Drops Chrome Extension — Unit Tests</h2>
   <pre id="out">Running...</pre>
   <script type="module">
-    import { ServiceMode } from '../shared/constants.js';
+    import { Actions, ServiceMode } from '../shared/constants.js';
     import {
       classifyGame,
       matchesMode,
@@ -27,6 +27,7 @@
       isTransientEmptyInventoryScan,
       evaluateAllCompleted,
       parseCampaignDateWindow,
+      validateMessageSender,
       buildBadgeSpec,
       buildProgressText
     } from '../shared/parsers.js';
@@ -615,6 +616,32 @@
     const endedKeyword = parseCampaignDateWindow('Escape from Tarkov Drops (종료됨)', day3NowMs);
     assert('parseCampaignDateWindow rejects explicit ended keyword',
       endedKeyword.parsed && !endedKeyword.isActive
+    );
+
+    // 13. Security & DNR optimization tests
+    const extId = 'abcdefghijklmnopabcdefghijklmnop';
+    const extOrigin = `chrome-extension://${extId}/`;
+    assert('validateMessageSender allows popup UI to call privileged START/CLAIM_DROPS',
+      validateMessageSender(Actions.START, { id: extId, url: `${extOrigin}popup/popup.html` }, extId, extOrigin) &&
+      validateMessageSender(Actions.CLAIM_DROPS, { id: extId, url: `${extOrigin}popup/popup.html` }, extId, extOrigin)
+    );
+    assert('validateMessageSender blocks content script tabs from calling START/STOP/CLAIM_DROPS/UPDATE_PREFERRED_STREAMERS',
+      !validateMessageSender(Actions.START, { id: extId, tab: { id: 10, url: 'https://www.twitch.tv/pestily' }, url: 'https://www.twitch.tv/pestily' }, extId, extOrigin) &&
+      !validateMessageSender(Actions.CLAIM_DROPS, { id: extId, tab: { id: 10, url: 'https://www.twitch.tv/pestily' } }, extId, extOrigin) &&
+      !validateMessageSender(Actions.UPDATE_PREFERRED_STREAMERS, { id: extId, tab: { id: 10, url: 'https://www.twitch.tv/pestily' } }, extId, extOrigin)
+    );
+    assert('validateMessageSender allows STREAM_ENDED & CHAT_WS_BLOCKED only from twitch.tv tabs of own extension',
+      validateMessageSender(Actions.STREAM_ENDED, { id: extId, tab: { id: 10, url: 'https://www.twitch.tv/pestily' } }, extId, extOrigin) &&
+      !validateMessageSender(Actions.STREAM_ENDED, { id: 'evil_other_ext', tab: { id: 10, url: 'https://www.twitch.tv/pestily' } }, extId, extOrigin) &&
+      !validateMessageSender(Actions.STREAM_ENDED, { id: extId, tab: { id: 10, url: 'https://example.com/' } }, extId, extOrigin)
+    );
+    const stealthRules = buildDnrRulesForTabs([42], []);
+    const mediaPingRule = stealthRules.find((r) => r.id === 5);
+    assert('DNR lean stealth rule set (4 rules) blocks ping and csp_report beacons too',
+      stealthRules.length === 4 &&
+      mediaPingRule &&
+      mediaPingRule.condition.resourceTypes.includes('ping') &&
+      mediaPingRule.condition.resourceTypes.includes('csp_report')
     );
 
     const passed = results.filter((r) => r.ok).length;

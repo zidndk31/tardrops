@@ -1,4 +1,25 @@
-import { ServiceMode, Timing, getTargetGame } from './constants.js';
+import { Actions, ServiceMode, Timing, getTargetGame } from './constants.js';
+
+const CONTENT_SCRIPT_ACTIONS = new Set([Actions.STREAM_ENDED, Actions.CHAT_WS_BLOCKED]);
+
+/**
+ * Enforces privilege separation between extension popup UI and Twitch tab content scripts.
+ */
+export function validateMessageSender(actionType, sender, extId, extOrigin) {
+  if (!actionType || !sender || !extId || sender.id !== extId) return false;
+  if (CONTENT_SCRIPT_ACTIONS.has(actionType)) {
+    const tabId = sender?.tab?.id;
+    const senderUrl = String(sender?.url || sender?.tab?.url || '');
+    return (
+      Number.isInteger(tabId) &&
+      tabId > 0 &&
+      /^https:\/\/(www|m)\.twitch\.tv\//i.test(senderUrl)
+    );
+  }
+  if (sender.tab) return false;
+  const senderUrl = String(sender.url || '');
+  return Boolean(extOrigin && senderUrl.startsWith(extOrigin));
+}
 
 export function classifyGame(href, text) {
   const h = String(href || '').toLowerCase();

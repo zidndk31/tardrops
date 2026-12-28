@@ -147,6 +147,9 @@ async function postGql(query, variables = {}, authToken = '') {
       method: 'POST',
       headers,
       body: JSON.stringify({ query, variables }),
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
       signal: controller.signal
     });
     if (!resp.ok) {

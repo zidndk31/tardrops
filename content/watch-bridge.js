@@ -159,6 +159,7 @@
     domCheckScheduled = true;
     setTimeout(() => {
       domCheckScheduled = false;
+      document.querySelectorAll('video, audio').forEach(bindMedia);
       syncSpaRoute();
       collapseSidebars();
       checkOfflineBanner();
@@ -166,19 +167,8 @@
   };
 
   if (document.documentElement) {
-    const obs = new MutationObserver((mutations) => {
-      for (const mut of mutations) {
-        for (const node of mut.addedNodes) {
-          if (node.nodeType !== 1) continue;
-          if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') {
-            bindMedia(node);
-          } else if (node.querySelectorAll) {
-            const medias = node.querySelectorAll('video, audio');
-            if (medias.length) medias.forEach(bindMedia);
-          }
-        }
-      }
-      scheduleDomMaintenance();
+    const obs = new MutationObserver(() => {
+      if (!domCheckScheduled) scheduleDomMaintenance();
     });
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }

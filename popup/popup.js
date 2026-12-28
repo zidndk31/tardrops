@@ -304,24 +304,45 @@ for (const btn of els.segButtons) {
   });
 }
 
+let toggleBusy = false;
 els.btnToggle.addEventListener('click', async () => {
-  const mode = latestSnapshot?.status?.mode || ServiceMode.IDLE;
-  if (mode !== ServiceMode.IDLE) {
-    await sendAction(Actions.STOP);
-  } else {
-    const res = await sendAction(Actions.START);
-    if (res?.reason === 'NOT_LOGGED_IN') {
-      await sendAction(Actions.OPEN_LOGIN);
+  if (toggleBusy) return;
+  toggleBusy = true;
+  els.btnToggle.disabled = true;
+  try {
+    const mode = latestSnapshot?.status?.mode || ServiceMode.IDLE;
+    if (mode !== ServiceMode.IDLE) {
+      await sendAction(Actions.STOP);
+    } else {
+      const res = await sendAction(Actions.START);
+      if (res?.reason === 'NOT_LOGGED_IN') {
+        await sendAction(Actions.OPEN_LOGIN);
+      }
     }
+  } finally {
+    toggleBusy = false;
+    els.btnToggle.disabled = false;
   }
 });
 
-els.btnCheckNow.addEventListener('click', () => {
-  sendAction(Actions.CHECK_NOW);
+els.btnCheckNow.addEventListener('click', async () => {
+  els.btnCheckNow.disabled = true;
+  try {
+    await sendAction(Actions.CHECK_NOW);
+  } finally {
+    const isRunning = (latestSnapshot?.status?.mode || ServiceMode.IDLE) !== ServiceMode.IDLE;
+    els.btnCheckNow.disabled = !isRunning;
+  }
 });
 
-els.btnSwitchChannel.addEventListener('click', () => {
-  sendAction(Actions.SWITCH_CHANNEL);
+els.btnSwitchChannel.addEventListener('click', async () => {
+  els.btnSwitchChannel.disabled = true;
+  try {
+    await sendAction(Actions.SWITCH_CHANNEL);
+  } finally {
+    els.btnSwitchChannel.disabled =
+      (latestSnapshot?.status?.mode || ServiceMode.IDLE) !== ServiceMode.WATCHING;
+  }
 });
 
 els.btnCurrentChannel.addEventListener('click', () => {
@@ -391,5 +412,15 @@ const handleClearLogs = () => {
 };
 els.btnClearLogs.addEventListener('click', handleClearLogs);
 els.btnModalClearLogs.addEventListener('click', handleClearLogs);
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (!els.listModal.classList.contains('hidden')) {
+      els.listModal.classList.add('hidden');
+    } else if (!els.logModal.classList.contains('hidden')) {
+      els.logModal.classList.add('hidden');
+    }
+  }
+});
 
 init();

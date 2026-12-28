@@ -16,7 +16,8 @@ import {
   isOnCooldown,
   isTransientEmptyInventoryScan,
   parsePreferredStreamers,
-  putChannelCooldown
+  putChannelCooldown,
+  validateMessageSender
 } from '../shared/parsers.js';
 import {
   appendLog,
@@ -178,8 +179,10 @@ async function startUnifiedAutoMode(initialLog = true) {
 
   const prefs = await getPrefs();
   const targetGame = getTargetGame(prefs.targetGame);
+  const nextRunId = Date.now();
 
   await updateRuntime({
+    sessionRunId: nextRunId,
     watchTabId: null,
     activeChannel: null,
     lastVideoTime: -1,
@@ -242,6 +245,7 @@ async function stopAutoMode(logMessage = '실행 중지') {
   await clearAllBlockerRules();
 
   await updateRuntime({
+    sessionRunId: Date.now(),
     watchTabId: null,
     activeChannel: null,
     isHealthyStreaming: false,
@@ -541,6 +545,14 @@ async function findAndOpenTargetChannel() {
     return await watchMutex.withLock(async () => {
     const { status, runtime, prefs } = await getAllState();
     if (status.mode !== ServiceMode.WATCHING) return;
+    const myRunId = runtime.sessionRunId;
+    const isSameWatchingSession = async () => {
+      const latest = await getAllState();
+      return (
+        latest.status.mode === ServiceMode.WATCHING &&
+        latest.runtime.sessionRunId === myRunId
+      );
+    };
 
     const auth = await checkTwitchAuth();
     const targetGame = getTargetGame(prefs.targetGame);
@@ -560,15 +572,14 @@ async function findAndOpenTargetChannel() {
 
     // 1) Try preferred streamers first (zero-tab GQL check -> DOM fallback only if GQL errors)
     for (const candidate of preferred) {
-      const currentStatus = await getStatus();
-      if (currentStatus.mode !== ServiceMode.WATCHING) return;
+      if (!(await isSameWatchingSession())) return;
 
       const gqlPref = await checkPreferredStreamerGql(candidate, targetGame.jsMode, auth.token);
       if (gqlPref.ok) {
         if (gqlPref.live && gqlPref.isTargetGame) {
           await appendLog(`선호 채널 라이브 감지(GQL): ${candidate}`);
           watchTabId = await ensureWatchTab(watchTabId, TwitchUrls.channelUrl(candidate, true));
-          if ((await getStatus()).mode !== ServiceMode.WATCHING) {
+          if (!(await isSameWatchingSession())) {
             await closeTabSafely(watchTabId);
             return;
           }
@@ -582,7 +593,7 @@ async function findAndOpenTargetChannel() {
       // DOM fallback for preferred streamer
       await appendLog(`선호 채널 확인(폴백): ${candidate}`);
       watchTabId = await ensureWatchTab(watchTabId, TwitchUrls.channelUrl(candidate, true));
-      if ((await getStatus()).mode !== ServiceMode.WATCHING) {
+      if (!(await isSameWatchingSession())) {
         await closeTabSafely(watchTabId);
         return;
       }
@@ -669,8 +680,7 @@ async function findAndOpenTargetChannel() {
       } catch (_) {}
     }
 
-    const latestStatus = await getStatus();
-    if (latestStatus.mode !== ServiceMode.WATCHING) return;
+    if (!(await isSameWatchingSession())) return;
 
     if (!chosenChannel) {
       await updateRuntime({ activeChannel: null, channelCooldowns: cooldowns });
@@ -684,10 +694,10 @@ async function findAndOpenTargetChannel() {
       return;
     }
 
-    const gLabel = chosenGameKey === 'arena' ? '아레나' : '본편';
+    const gLabel = chosenGameKey === 'arena' ? '아레나' : 'eft' === chosenGameKey ? '본편' : '본편';
     await appendLog(`채널 선택: [${gLabel}] ${chosenChannel} (후보 ${candidateCount}개)`);
     watchTabId = await ensureWatchTab(watchTabId, TwitchUrls.channelUrl(chosenChannel, true));
-    if ((await getStatus()).mode !== ServiceMode.WATCHING) {
+    if (!(await isSameWatchingSession())) {
       await closeTabSafely(watchTabId);
       return;
     }
@@ -772,17 +782,24 @@ async function checkWatchHealth() {
       } catch (_) {}
 
       const targetGame = getTargetGame(prefs.targetGame);
-      const health = await execInTab(runtime.watchTabId, checkStreamHealthFn, [targetGame.jsMode]);
+      const urlSlug = extractChannelSlugFromUrl(watchTab.url) || runtime.activeChannel;
+      // Run DOM probe and read-only GQL live check in parallel to cut SW wake latency in half
+      let [health, gqlLive] = await Promise.all([
+        execInTab(runtime.watchTabId, checkStreamHealthFn, [targetGame.jsMode]),
+        checkPreferredStreamerGql(urlSlug, targetGame.jsMode, auth.token)
+      ]);
 
       let channel = runtime.activeChannel;
       let raidedFrom = '';
-      const detectedSlug =
-        health?.currentChannelSlug || extractChannelSlugFromUrl(watchTab.url);
+      const detectedSlug = health?.currentChannelSlug || extractChannelSlugFromUrl(watchTab.url);
       if (detectedSlug && detectedSlug !== channel) {
         raidedFrom = channel;
         await appendLog(`레이드/채널 이동 감지 (${channel} -> ${detectedSlug})`);
         channel = detectedSlug;
         await updateRuntime({ activeChannel: channel, lastVideoTime: -1, stallCount: 0 });
+        if (channel !== urlSlug) {
+          gqlLive = await checkPreferredStreamerGql(channel, targetGame.jsMode, auth.token);
+        }
       }
 
       const triggerSwitch = async (reasonMsg) => {
@@ -802,7 +819,6 @@ async function checkWatchHealth() {
       };
 
       // Authoritative read-only GQL live & game check (immune to offline trailers, VOD autoplay, sidebar badges)
-      const gqlLive = await checkPreferredStreamerGql(channel, targetGame.jsMode, auth.token);
       if (gqlLive.ok) {
         if (!gqlLive.live) {
           await triggerSwitch(`방송 종료 감지 (${channel}) -> 채널 전환`);
@@ -1756,8 +1772,15 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const actionType = message?.type;
+  const extOrigin = typeof chrome.runtime.getURL === 'function' ? chrome.runtime.getURL('') : '';
+  if (!validateMessageSender(actionType, sender, chrome.runtime.id, extOrigin)) {
+    sendResponse({ ok: false, reason: 'FORBIDDEN_SENDER' });
+    return false;
+  }
+
   const handle = async () => {
-    switch (message?.type) {
+    switch (actionType) {
       case Actions.GET_SNAPSHOT: {
         await syncAuthStatus();
         await ensureActiveAlarms();
@@ -1839,7 +1862,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             pausedAfterAllDropsCompleted: false,
             peakTotalDropCount: 0,
             allDoneConfirmStreak: 0,
-            completedCampaignSignature: ''
+            completedCampaignSignature: '',
+            completedCampaignIds: [],
+            activeCampaignSignature: '',
+            activeWindowStartAt: 0,
+            activeWindowEndAt: 0
           });
           await updateStatus({ allDropsCompleted: false });
           checkTarkovCampaignNow({ manual: true }).catch(() => {});
@@ -1851,6 +1878,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!matchesCurrent) {
             startUnifiedAutoMode(false).catch(() => {});
           } else {
+            // Reset peakTotalDropCount so narrowing Both -> EFT/Arena never blocks completion detection
+            await updateRuntime({
+              peakTotalDropCount: 0,
+              allDoneConfirmStreak: 0,
+              activeCampaignSignature: ''
+            });
+            checkInventoryNow({ manual: true }).catch(() => {});
             await refreshBadge();
           }
         } else {
@@ -1860,7 +1894,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case Actions.UPDATE_PREFERRED_STREAMERS: {
-        await updatePrefs({ preferredStreamersRaw: String(message.value || '').trim() });
+        const sanitized = String(message.value || '').trim().slice(0, 500);
+        await updatePrefs({ preferredStreamersRaw: sanitized });
         return { ok: true };
       }
 
@@ -1882,8 +1917,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const currentCh = runtime.activeChannel;
         if (!currentCh) return { ok: false };
 
+        const allowedReasons = new Set(['video_ended', 'offline_banner', 'non_live_route']);
+        const safeReason = allowedReasons.has(message.reason) ? message.reason : 'ended';
+
         // Guard against false video_ended events when pre-roll/mid-roll ads finish while stream is live
-        if (message.reason === 'video_ended') {
+        if (safeReason === 'video_ended') {
           const auth = await checkTwitchAuth();
           const targetGame = getTargetGame(prefs.targetGame);
           const gqlLive = await checkPreferredStreamerGql(currentCh, targetGame.jsMode, auth.token);
@@ -1900,7 +1938,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           channelCooldowns: nextCooldowns
         });
         await appendLog(
-          `방송 종료 즉시 감지 (${currentCh} · ${message.reason || 'ended'}) -> 다른 방송으로 전환`
+          `방송 종료 즉시 감지 (${currentCh} · ${safeReason}) -> 다른 방송으로 전환`
         );
         findAndOpenTargetChannel().catch(() => {});
         return { ok: true };
@@ -1910,8 +1948,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const { status, runtime } = await getAllState();
         if (status.mode !== ServiceMode.WATCHING) return { ok: false };
         if (!sender?.tab?.id || sender.tab.id !== runtime.watchTabId) return { ok: false };
-        const count = Number(message.count || 0);
-        if (count > (runtime.blockedChatWsCount || 0)) {
+        const rawCount = Number(message.count);
+        if (!Number.isFinite(rawCount) || rawCount <= 0) return { ok: false };
+        const prevCount = runtime.blockedChatWsCount || 0;
+        const count = Math.min(Math.floor(rawCount), prevCount + 50, 99999);
+        if (count > prevCount) {
           await updateRuntime({ blockedChatWsCount: count });
           await updateStatus({
             perfStatsText: buildPerfSummary({

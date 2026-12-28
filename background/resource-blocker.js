@@ -103,25 +103,13 @@ export function buildDnrRulesForTabs(watchOrScanTabIds = [], claimTabIds = []) {
       }
     });
 
-    // Priority 2: Block fonts & images on Twitch asset CDNs while keeping JS/CSS intact
-    rules.push({
-      id: 4,
-      priority: 2,
-      action: { type: 'block' },
-      condition: {
-        requestDomains: [...TWITCH_STATIC_ASSET_DOMAINS],
-        resourceTypes: ['font', 'image'],
-        tabIds: stealthTabs
-      }
-    });
-
-    // Priority 1: Block remaining images & fonts on managed stealth tabs
+    // Priority 1: Block images, fonts, ping, and CSP reports on managed stealth tabs
     rules.push({
       id: 5,
       priority: 1,
       action: { type: 'block' },
       condition: {
-        resourceTypes: ['font', 'image'],
+        resourceTypes: ['font', 'image', 'ping', 'csp_report'],
         tabIds: stealthTabs
       }
     });

@@ -30,6 +30,7 @@ export const DEFAULT_STATUS = Object.freeze({
 });
 
 export const DEFAULT_RUNTIME = Object.freeze({
+  sessionRunId: 0,
   watchTabId: null,
   activeChannel: null,
   activeChannelGameKey: 'eft',
@@ -108,10 +109,31 @@ export async function getPrefs() {
   return { ...cloneDefaults(DEFAULT_PREFS), ...(data[STORAGE_KEYS.PREFS] || {}) };
 }
 
+function hasPatchChanges(current, patch) {
+  if (!patch || typeof patch !== 'object') return false;
+  for (const key of Object.keys(patch)) {
+    const a = current[key];
+    const b = patch[key];
+    if (a === b) continue;
+    if (
+      a !== null &&
+      b !== null &&
+      typeof a === 'object' &&
+      typeof b === 'object' &&
+      JSON.stringify(a) === JSON.stringify(b)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function updateStatus(updater) {
   return enqueueStorage(async () => {
     const current = await getStatus();
     const patch = typeof updater === 'function' ? updater(current) : updater;
+    if (!hasPatchChanges(current, patch)) return current;
     const next = { ...current, ...patch };
     await chrome.storage.local.set({ [STORAGE_KEYS.STATUS]: next });
     return next;
@@ -122,6 +144,7 @@ export function updateRuntime(updater) {
   return enqueueStorage(async () => {
     const current = await getRuntime();
     const patch = typeof updater === 'function' ? updater(current) : updater;
+    if (!hasPatchChanges(current, patch)) return current;
     const next = { ...current, ...patch };
     await chrome.storage.local.set({ [STORAGE_KEYS.RUNTIME]: next });
     return next;
@@ -132,6 +155,7 @@ export function updatePrefs(updater) {
   return enqueueStorage(async () => {
     const current = await getPrefs();
     const patch = typeof updater === 'function' ? updater(current) : updater;
+    if (!hasPatchChanges(current, patch)) return current;
     const next = { ...current, ...patch };
     await chrome.storage.local.set({ [STORAGE_KEYS.PREFS]: next });
     return next;

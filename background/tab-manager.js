@@ -43,9 +43,10 @@ export async function checkTwitchAuth() {
       chrome.cookies.get({ url: TwitchUrls.BASE, name: 'name' }),
       chrome.cookies.get({ url: TwitchUrls.MOBILE, name: 'login' })
     ]);
-    const token = wwwAuth?.value || mobileAuth?.value || '';
+    const token = String(wwwAuth?.value || mobileAuth?.value || '').trim();
     const loggedIn = token.length > 5;
-    const username = wwwLogin?.value || wwwName?.value || mobileLogin?.value || '';
+    const rawUser = String(wwwLogin?.value || wwwName?.value || mobileLogin?.value || '').trim();
+    const username = rawUser.slice(0, 40);
     return { loggedIn, username, token };
   } catch (_) {
     return { loggedIn: false, username: '', token: '' };
@@ -192,6 +193,8 @@ export async function ensureWatchTab(existingTabId, initialUrl) {
 
   const tab = await chrome.tabs.create(createProps);
   const tabId = tab.id;
+  // Persist watchTabId immediately before navigation so manual close or Stop during load is caught instantly
+  await updateRuntime({ watchTabId: tabId, dnrActive: true });
   await chrome.tabs.update(tabId, {
     muted: true,
     pinned: true,

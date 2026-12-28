@@ -225,12 +225,18 @@ export function checkStreamHealthFn(targetMode) {
       result.currentTime = Number(video.currentTime || 0);
       result.videoHeight = Number(video.videoHeight || 0);
 
-      const qKey = `__tarkovQualityAttempted_${location.pathname}`;
-      if (result.videoHeight > 240 && !window[qKey]) {
-        window[qKey] = true;
+      const qKey = `__tarkovQualityAttempts_${location.pathname}`;
+      const attempts = Number(window[qKey] || 0);
+      const adPlaying = Boolean(
+        (mainEl || document).querySelector(
+          '[data-a-target="video-ad-label"], [data-a-target="video-ad-countdown"]'
+        )
+      );
+      if (result.videoHeight > 240 && attempts < 3 && !adPlaying) {
         try {
           const settingsBtn = document.querySelector('button[data-a-target="player-settings-button"]');
           if (settingsBtn) {
+            window[qKey] = attempts + 1;
             settingsBtn.click();
             setTimeout(() => {
               const qItem = document.querySelector(
