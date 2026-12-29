@@ -153,6 +153,74 @@ export function isTransientEmptyInventoryScan(scan) {
 }
 
 /**
+ * Pure evaluator for watch-tab playback progress, recovery wake pulses, and minimized-window deferral.
+ * Prevents false 91s channel-switch loops when Chromium's DeferMediaLoad holds a never-shown tab in a minimized window.
+ */
+export function evaluateStreamStall({
+  health,
+  prevTime = -1,
+  prevStallCount = 0,
+  raidedFrom = '',
+  watchTabMediaUnlocked = false,
+  windowMinimized = false
+}) {
+  const currentTime = Number(health?.currentTime);
+  const readyState = Number(health?.readyState || 0);
+  const hasVideo = Boolean(health?.hasVideo);
+  const paused = Boolean(health?.paused);
+  const validTime = Number.isFinite(currentTime) && currentTime > 0;
+  const effectivePrevTime = raidedFrom ? -1 : prevTime;
+
+  const progressed =
+    hasVideo &&
+    readyState >= 2 &&
+    !paused &&
+    validTime &&
+    (effectivePrevTime < 0 || Math.abs(currentTime - effectivePrevTime) > 0.2);
+
+  if (progressed) {
+    return {
+      progressed: true,
+      deferredByMinimizedWindow: false,
+      shouldAttemptUnlock: false,
+      shouldSwitchChannel: false,
+      nextStall: 0,
+      nextVideoTime: currentTime
+    };
+  }
+
+  const baseStall = raidedFrom ? 0 : prevStallCount || 0;
+  const deferredByMinimizedWindow = Boolean(
+    windowMinimized && !watchTabMediaUnlocked && hasVideo && readyState === 0 && !validTime
+  );
+
+  if (deferredByMinimizedWindow) {
+    return {
+      progressed: false,
+      deferredByMinimizedWindow: true,
+      shouldAttemptUnlock: false,
+      shouldSwitchChannel: false,
+      nextStall: Math.max(1, Math.min(1, baseStall + 1)),
+      nextVideoTime: effectivePrevTime
+    };
+  }
+
+  const nextStall = baseStall + 1;
+  const needsMediaWake = Boolean(hasVideo && (paused || readyState < 2 || !validTime));
+  const shouldSwitchChannel = nextStall >= 3;
+  const shouldAttemptUnlock = !shouldSwitchChannel && needsMediaWake && !windowMinimized;
+
+  return {
+    progressed: false,
+    deferredByMinimizedWindow: false,
+    shouldAttemptUnlock,
+    shouldSwitchChannel,
+    nextStall,
+    nextVideoTime: validTime ? currentTime : effectivePrevTime
+  };
+}
+
+/**
  * Evaluates whether all target drops are completed using the same
  * 2-consecutive-check & peakTotalDropCount guard from DropsForegroundService.kt.
  */

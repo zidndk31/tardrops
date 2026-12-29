@@ -21,7 +21,122 @@ export function scrollTwitchContainersFn(deltaPx) {
   return 'ok';
 }
 
-export function checkStreamHealthFn(targetMode) {
+export async function kickWatchTabMediaFn(playUnlockVideo = false) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let gateClicked = false;
+  let silentMediaPlayed = false;
+
+  try {
+    const matureBtn = document.querySelector(
+      'button[data-a-target="player-overlay-mature-accept"], button[data-a-target="content-classification-gate-overlay-start-watching-button"]'
+    );
+    if (matureBtn && !matureBtn.disabled) {
+      matureBtn.click();
+      gateClicked = true;
+    } else {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      for (const b of buttons) {
+        const t = (b.innerText || b.textContent || '').trim();
+        if (/^(Start Watching|시청 시작|시청 계속하기)$/i.test(t) && !b.disabled) {
+          b.click();
+          gateClicked = true;
+          break;
+        }
+      }
+    }
+    const consentBtn = document.querySelector('button[data-a-target="consent-banner-accept"]');
+    if (consentBtn && !consentBtn.disabled) consentBtn.click();
+  } catch (_) {}
+
+  // When the tab is briefly visible, play a tiny muted <video> backed by a 2x2 canvas stream.
+  // Blink's AutoplayPolicy permits muted <video> (unlike <audio>) with zero user gesture & zero MEI,
+  // and playing it flips RenderFrameImpl's has_played_media_before = true with zero CSP URLs.
+  if (playUnlockVideo) {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 2;
+      const ctx = canvas.getContext('2d');
+      if (ctx) ctx.fillRect(0, 0, 2, 2);
+      const stream = canvas.captureStream(4);
+      const helperVideo = document.createElement('video');
+      helperVideo.muted = true;
+      helperVideo.playsInline = true;
+      helperVideo.srcObject = stream;
+      try {
+        await Promise.race([helperVideo.play(), wait(350)]);
+        silentMediaPlayed = !helperVideo.paused || helperVideo.readyState >= 2;
+      } catch (_) {}
+      setTimeout(() => {
+        try {
+          helperVideo.pause();
+          stream.getTracks().forEach((t) => t.stop());
+          helperVideo.srcObject = null;
+        } catch (_) {}
+      }, 120);
+    } catch (_) {}
+  }
+
+  if (gateClicked) {
+    await wait(650);
+  }
+
+  const mainEl = document.querySelector('main') || document.body;
+  const offlineEl = mainEl
+    ? mainEl.querySelector(
+        '.channel-status-info--offline, .home-offline-hero, [data-a-target="home-offline-hero"], [data-a-target="home-offline-carousel"], [data-a-target="offline-embeds-overlay"]'
+      )
+    : null;
+  const mainVideos = mainEl ? Array.from(mainEl.querySelectorAll('video')) : [];
+  const allVideos =
+    mainVideos.length > 0 ? mainVideos : Array.from(document.querySelectorAll('video'));
+  const video =
+    allVideos.find((v) => !v.paused && Number(v.readyState || 0) >= 2) ||
+    [...allVideos].sort((a, b) => Number(b.readyState || 0) - Number(a.readyState || 0))[0] ||
+    null;
+
+  if (video && !offlineEl) {
+    try {
+      if (video.volume > 0.05) video.volume = 0.01;
+    } catch (_) {}
+    if (video.paused) {
+      try {
+        await Promise.race([
+          video.play().catch(async () => {
+            video.muted = true;
+            await video.play();
+          }),
+          wait(750)
+        ]);
+        if (!video.paused) {
+          await wait(150);
+        }
+      } catch (_) {}
+    }
+  }
+
+  const activeVideo =
+    allVideos.find((v) => !v.paused && Number(v.readyState || 0) >= 2) || video;
+  const playing = Boolean(
+    activeVideo &&
+      !activeVideo.paused &&
+      Number(activeVideo.readyState || 0) >= 2 &&
+      Number(activeVideo.currentTime || 0) > 0
+  );
+
+  return {
+    hasVideo: Boolean(activeVideo),
+    playing,
+    paused: activeVideo ? Boolean(activeVideo.paused) : true,
+    readyState: activeVideo ? Number(activeVideo.readyState || 0) : 0,
+    currentTime: activeVideo ? Number(activeVideo.currentTime || 0) : 0,
+    gateClicked,
+    silentMediaPlayed
+  };
+}
+
+export async function checkStreamHealthFn(targetMode) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const classifyGame = (href, text) => {
     const h = (href || '').toLowerCase();
     const t = (text || '').toLowerCase();
@@ -75,17 +190,20 @@ export function checkStreamHealthFn(targetMode) {
     const bodyText = document.body && document.body.innerText ? document.body.innerText : '';
 
     // 1) Click mature content / content classification gate if present
+    let gateClicked = false;
     const matureBtn = document.querySelector(
       'button[data-a-target="player-overlay-mature-accept"], button[data-a-target="content-classification-gate-overlay-start-watching-button"]'
     );
     if (matureBtn && !matureBtn.disabled) {
       matureBtn.click();
+      gateClicked = true;
     } else {
       const buttons = Array.from(document.querySelectorAll('button'));
       for (const b of buttons) {
         const t = (b.innerText || '').trim();
         if (/^(Start Watching|시청 시작|시청 계속하기)$/i.test(t) && !b.disabled) {
           b.click();
+          gateClicked = true;
           break;
         }
       }
@@ -94,6 +212,10 @@ export function checkStreamHealthFn(targetMode) {
     // 2) Dismiss cookie consent banner
     const consentBtn = document.querySelector('button[data-a-target="consent-banner-accept"]');
     if (consentBtn) consentBtn.click();
+
+    if (gateClicked) {
+      await wait(1000);
+    }
 
     // 3) Keep chat collapsed (only click when expanded)
     const collapseBtn = document.querySelector(
@@ -206,16 +328,16 @@ export function checkStreamHealthFn(targetMode) {
 
       if (video.paused && !result.offline && !result.playerError) {
         try {
-          const p = video.play();
-          if (p && typeof p.catch === 'function') {
-            p.catch(() => {
+          await Promise.race([
+            video.play().catch(async () => {
               // If Chrome Autoplay Policy blocks unmuted playback, fall back to muted playback
-              try {
-                video.muted = true;
-                const p2 = video.play();
-                if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
-              } catch (_) {}
-            });
+              video.muted = true;
+              await video.play();
+            }),
+            wait(1200)
+          ]);
+          if (!video.paused) {
+            await wait(250);
           }
         } catch (_) {}
       }

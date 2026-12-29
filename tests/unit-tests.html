@@ -26,6 +26,7 @@
       putChannelCooldown,
       isTransientEmptyInventoryScan,
       evaluateAllCompleted,
+      evaluateStreamStall,
       parseCampaignDateWindow,
       validateMessageSender,
       buildBadgeSpec,
@@ -642,6 +643,61 @@
       mediaPingRule &&
       mediaPingRule.condition.resourceTypes.includes('ping') &&
       mediaPingRule.condition.resourceTypes.includes('csp_report')
+    );
+
+    // 14. Background watch-tab DeferMediaLoad & stall recovery tests
+    const stallHealthy = evaluateStreamStall({
+      health: { hasVideo: true, readyState: 4, paused: false, currentTime: 29.4 },
+      prevTime: -1,
+      prevStallCount: 2,
+      watchTabMediaUnlocked: false,
+      windowMinimized: false
+    });
+    assert('evaluateStreamStall marks progressed=true and resets stallCount on active playback',
+      stallHealthy.progressed && stallHealthy.nextStall === 0 && !stallHealthy.shouldSwitchChannel
+    );
+
+    const stallDeferredVisible = evaluateStreamStall({
+      health: { hasVideo: true, readyState: 0, paused: true, currentTime: 0 },
+      prevTime: -1,
+      prevStallCount: 0,
+      watchTabMediaUnlocked: false,
+      windowMinimized: false
+    });
+    assert('evaluateStreamStall triggers unlock pulse on readyState=0 when window is not minimized',
+      !stallDeferredVisible.progressed &&
+      stallDeferredVisible.shouldAttemptUnlock &&
+      !stallDeferredVisible.shouldSwitchChannel &&
+      stallDeferredVisible.nextStall === 1
+    );
+
+    const stallDeferredMinimized = evaluateStreamStall({
+      health: { hasVideo: true, readyState: 0, paused: true, currentTime: 0 },
+      prevTime: -1,
+      prevStallCount: 1,
+      watchTabMediaUnlocked: false,
+      windowMinimized: true
+    });
+    assert('evaluateStreamStall holds stallCount at 1 without switching channels when window is minimized before media unlock',
+      !stallDeferredMinimized.progressed &&
+      stallDeferredMinimized.deferredByMinimizedWindow &&
+      !stallDeferredMinimized.shouldAttemptUnlock &&
+      !stallDeferredMinimized.shouldSwitchChannel &&
+      stallDeferredMinimized.nextStall === 1
+    );
+
+    const stallRealFreeze = evaluateStreamStall({
+      health: { hasVideo: true, readyState: 4, paused: false, currentTime: 142.5 },
+      prevTime: 142.5,
+      prevStallCount: 2,
+      watchTabMediaUnlocked: true,
+      windowMinimized: true
+    });
+    assert('evaluateStreamStall still switches channel on 3rd strike when already-unlocked stream genuinely freezes',
+      !stallRealFreeze.progressed &&
+      !stallRealFreeze.deferredByMinimizedWindow &&
+      stallRealFreeze.shouldSwitchChannel &&
+      stallRealFreeze.nextStall === 3
     );
 
     const passed = results.filter((r) => r.ok).length;

@@ -32,6 +32,7 @@ export const DEFAULT_STATUS = Object.freeze({
 export const DEFAULT_RUNTIME = Object.freeze({
   sessionRunId: 0,
   watchTabId: null,
+  watchTabMediaUnlocked: false,
   activeChannel: null,
   activeChannelGameKey: 'eft',
   preferredBothGameKey: 'eft',

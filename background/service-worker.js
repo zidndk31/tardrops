@@ -10,6 +10,7 @@ import {
   buildPerfSummary,
   buildProgressText,
   evaluateAllCompleted,
+  evaluateStreamStall,
   extractChannelSlugFromUrl,
   formatChannelDisplay,
   formatTimeOffset,
@@ -49,11 +50,13 @@ import {
   execInTab,
   focusTabById,
   isTabAlive,
+  isTabWindowMinimized,
   navigateAndWait,
   openOrFocusUrl,
   pollUntilReady,
   sleep,
   sweepOrphanedTempTabs,
+  unlockWatchTabMedia,
   withTempTab
 } from './tab-manager.js';
 import {
@@ -184,6 +187,7 @@ async function startUnifiedAutoMode(initialLog = true) {
   await updateRuntime({
     sessionRunId: nextRunId,
     watchTabId: null,
+    watchTabMediaUnlocked: false,
     activeChannel: null,
     lastVideoTime: -1,
     lastVideoHeight: 160,
@@ -247,6 +251,7 @@ async function stopAutoMode(logMessage = '실행 중지') {
   await updateRuntime({
     sessionRunId: Date.now(),
     watchTabId: null,
+    watchTabMediaUnlocked: false,
     activeChannel: null,
     isHealthyStreaming: false,
     pausedAfterAllDropsCompleted: false,
@@ -716,6 +721,7 @@ async function activateChannel(watchTabId, channel, gameKey, cooldowns) {
   cachedWatchTabId = watchTabId;
   const runtime = await updateRuntime({
     watchTabId,
+    watchTabMediaUnlocked: false,
     activeChannel: channel,
     activeChannelGameKey: gameKey,
     lastVideoTime: -1,
@@ -739,6 +745,24 @@ async function activateChannel(watchTabId, channel, gameKey, cooldowns) {
   });
   await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_RECOVER_MIN, Timing.HEALTH_STEADY_MIN);
   await refreshBadge();
+
+  const wake = await unlockWatchTabMedia(watchTabId);
+  if ((await getStatus()).mode !== ServiceMode.WATCHING) return;
+  if (wake?.unlocked) {
+    await updateRuntime({
+      watchTabMediaUnlocked: true,
+      ...(wake.playing ? { isHealthyStreaming: true } : {})
+    });
+    if (wake.playing) {
+      await updateStatus({ playerState: '정상 시청 중 · 160p 탭 음소거' });
+      await refreshBadge();
+    }
+  } else if (wake?.minimized) {
+    await updateStatus({
+      playerState: '크롬 창 최소화 대기 · 창을 한 번 열면 재생 시작'
+    });
+    await refreshBadge();
+  }
 }
 
 async function checkWatchHealth() {
@@ -892,14 +916,15 @@ async function checkWatchHealth() {
         return;
       }
 
-      const validTime = Number.isFinite(health.currentTime) && health.currentTime > 0;
-      const prevTime = raidedFrom ? -1 : runtime.lastVideoTime;
-      const progressed =
-        health.hasVideo &&
-        health.readyState >= 2 &&
-        !health.paused &&
-        validTime &&
-        (prevTime < 0 || Math.abs(health.currentTime - prevTime) > 0.2);
+      const windowMinimized = await isTabWindowMinimized(runtime.watchTabId);
+      const stallEval = evaluateStreamStall({
+        health,
+        prevTime: runtime.lastVideoTime,
+        prevStallCount: runtime.stallCount,
+        raidedFrom,
+        watchTabMediaUnlocked: Boolean(runtime.watchTabMediaUnlocked),
+        windowMinimized
+      });
 
       const display = formatChannelDisplay(channel, gameKey);
       const perfStatsText = buildPerfSummary({
@@ -909,11 +934,12 @@ async function checkWatchHealth() {
         dnrActive: runtime.dnrActive
       });
 
-      if (progressed) {
+      if (stallEval.progressed) {
         await updateRuntime({
           activeChannel: channel,
           activeChannelGameKey: gameKey,
-          lastVideoTime: health.currentTime,
+          watchTabMediaUnlocked: true,
+          lastVideoTime: stallEval.nextVideoTime,
           lastVideoHeight: videoHeight,
           lastChatCollapsed: chatCollapsed,
           stallCount: 0,
@@ -927,25 +953,55 @@ async function checkWatchHealth() {
         await scheduleAlarm(Alarms.HEALTH_CHECK, Timing.HEALTH_STEADY_MIN, Timing.HEALTH_STEADY_MIN);
         scheduledNext = true;
         await refreshBadge();
-      } else {
-        const nextStall = (raidedFrom ? 0 : runtime.stallCount || 0) + 1;
+      } else if (stallEval.deferredByMinimizedWindow) {
         await updateRuntime({
           activeChannel: channel,
           activeChannelGameKey: gameKey,
-          lastVideoTime: validTime ? health.currentTime : prevTime,
+          lastVideoTime: stallEval.nextVideoTime,
           lastVideoHeight: videoHeight,
           lastChatCollapsed: chatCollapsed,
-          stallCount: nextStall,
+          stallCount: stallEval.nextStall,
           isHealthyStreaming: false
         });
         await updateStatus({
           currentChannel: display,
-          playerState: `재생 확인 중 (${nextStall}/3)`,
+          playerState: '크롬 창 최소화 대기 · 창을 한 번 열면 재생 시작',
+          perfStatsText
+        });
+        await scheduleAlarm(
+          Alarms.HEALTH_CHECK,
+          Timing.HEALTH_RECOVER_MIN,
+          Timing.HEALTH_STEADY_MIN
+        );
+        scheduledNext = true;
+        await refreshBadge();
+      } else {
+        let unlockedNow = Boolean(runtime.watchTabMediaUnlocked);
+        if (stallEval.shouldAttemptUnlock) {
+          const wake = await unlockWatchTabMedia(runtime.watchTabId, {
+            forcePulse: !unlockedNow || Number(health.readyState || 0) === 0
+          });
+          if (wake?.unlocked) unlockedNow = true;
+        }
+
+        await updateRuntime({
+          activeChannel: channel,
+          activeChannelGameKey: gameKey,
+          watchTabMediaUnlocked: unlockedNow,
+          lastVideoTime: stallEval.nextVideoTime,
+          lastVideoHeight: videoHeight,
+          lastChatCollapsed: chatCollapsed,
+          stallCount: stallEval.nextStall,
+          isHealthyStreaming: false
+        });
+        await updateStatus({
+          currentChannel: display,
+          playerState: `재생 확인 중 (${stallEval.nextStall}/3)`,
           perfStatsText
         });
         await refreshBadge();
 
-        if (nextStall >= 3) {
+        if (stallEval.shouldSwitchChannel) {
           await triggerSwitch(`영상 정체 (${channel}) -> 채널 전환`);
         } else {
           await scheduleAlarm(
@@ -1380,6 +1436,7 @@ async function enterAllCompletedWaitMode({
 
   await updateRuntime({
     watchTabId: null,
+    watchTabMediaUnlocked: false,
     activeChannel: null,
     isHealthyStreaming: false,
     pausedAfterAllDropsCompleted: true,
@@ -1768,6 +1825,19 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
         } catch (_) {}
       }
     }
+  }
+});
+
+chrome.windows.onFocusChanged.addListener(async (windowId) => {
+  if (!Number.isInteger(windowId) || windowId === chrome.windows.WINDOW_ID_NONE) return;
+  if (isSwitchingChannel) return;
+  const { status, runtime } = await getAllState();
+  if (
+    status.mode === ServiceMode.WATCHING &&
+    !runtime.watchTabMediaUnlocked &&
+    Number.isInteger(runtime.watchTabId)
+  ) {
+    checkWatchHealth().catch(() => {});
   }
 });
 

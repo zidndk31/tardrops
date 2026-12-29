@@ -1,4 +1,5 @@
 import { TwitchUrls } from '../shared/constants.js';
+import { kickWatchTabMediaFn } from '../scripts/twitch-scanners.js';
 import { getRuntime, updateRuntime } from '../shared/state.js';
 import {
   addManagedTabToBlocker,
@@ -287,6 +288,90 @@ export async function openOrFocusUrl(url) {
   if (windowId !== undefined) createProps.windowId = windowId;
   const tab = await chrome.tabs.create(createProps);
   return tab.id;
+}
+
+export async function isTabWindowMinimized(tabId) {
+  if (!Number.isInteger(tabId) || tabId <= 0) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab?.windowId) return false;
+    const win = await chrome.windows.get(tab.windowId);
+    return win?.state === 'minimized';
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Lifts Chromium's C++ DeferMediaLoad (render_frame->IsHidden() && !has_played_media_before)
+ * on newly navigated background watch tabs.
+ *
+ * 1) First probes in the background without touching active tab focus (zero tab switch if already playing).
+ * 2) Only when playback has not started and the Chrome window is not minimized, briefly activates the
+ *    muted watch tab (without focusing the OS window), triggers a 40ms silent blob: WAV + <video>.play(),
+ *    and immediately restores the user's previous active tab.
+ */
+export async function unlockWatchTabMedia(tabId, { forcePulse = false } = {}) {
+  if (!(await isTabAlive(tabId))) {
+    return { unlocked: false, playing: false, minimized: false, pulsed: false };
+  }
+
+  if (!forcePulse) {
+    await sleep(900);
+    const bgProbe = await execInTab(tabId, kickWatchTabMediaFn, [false]);
+    if (bgProbe?.playing) {
+      return { unlocked: true, playing: true, minimized: false, pulsed: false };
+    }
+  }
+
+  let tab = null;
+  let win = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+    if (tab?.windowId) {
+      win = await chrome.windows.get(tab.windowId);
+    }
+  } catch (_) {
+    return { unlocked: false, playing: false, minimized: false, pulsed: false };
+  }
+
+  if (!win || win.state === 'minimized') {
+    return { unlocked: false, playing: false, minimized: true, pulsed: false };
+  }
+
+  let prevActiveTabId = null;
+  try {
+    const activeTabs = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+    if (activeTabs.length > 0 && activeTabs[0].id && activeTabs[0].id !== tabId) {
+      prevActiveTabId = activeTabs[0].id;
+    }
+  } catch (_) {}
+
+  let kickRes = null;
+  try {
+    await chrome.tabs.update(tabId, { active: true, muted: true });
+    await sleep(180);
+    kickRes = await execInTab(tabId, kickWatchTabMediaFn, [true]);
+    if (!kickRes?.playing) {
+      await sleep(450);
+      kickRes = (await execInTab(tabId, kickWatchTabMediaFn, [false])) || kickRes;
+    }
+  } catch (_) {
+  } finally {
+    if (prevActiveTabId && (await isTabAlive(prevActiveTabId))) {
+      try {
+        const currentActive = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+        const stillOnWatchTab = currentActive.length === 0 || currentActive[0].id === tabId;
+        if (stillOnWatchTab) {
+          await chrome.tabs.update(prevActiveTabId, { active: true });
+        }
+      } catch (_) {}
+    }
+  }
+
+  const playing = Boolean(kickRes?.playing);
+  const unlocked = Boolean(playing || kickRes?.silentMediaPlayed);
+  return { unlocked, playing, minimized: false, pulsed: true };
 }
 
 export async function focusTabById(tabId) {

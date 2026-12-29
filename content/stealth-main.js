@@ -94,10 +94,13 @@
       const nativeGetItem = Storage.prototype.getItem;
       const nativeSetItem = Storage.prototype.setItem;
 
+      // Start muted ('video-muted': { default: true }) so Chrome's Autoplay Policy never blocks
+      // initial playback with NotAllowedError on profiles with low/zero Twitch MEI scores.
+      // Keep any Twitch player video-muted updates isolated in memory so real localStorage is untouched.
       const virtualOverrides = {
         'video-quality': JSON.stringify({ default: '160p30' }),
         's-qs-ts': String(Date.now()),
-        'video-muted': JSON.stringify({ default: false }),
+        'video-muted': JSON.stringify({ default: true }),
         volume: '0.01',
         mature: 'true',
         lowLatencyModeEnabled: 'false'
@@ -113,7 +116,10 @@
 
       Storage.prototype.setItem = function (key, value) {
         if (this === window.localStorage && Object.prototype.hasOwnProperty.call(virtualOverrides, key)) {
-          // Keep user's real localStorage untouched; ignore Twitch's attempts to overwrite quality/volume
+          // Keep user's real localStorage untouched; reflect player mute state only in virtual memory
+          if (key === 'video-muted' && typeof value === 'string') {
+            virtualOverrides[key] = value;
+          }
           return;
         }
         return nativeSetItem.call(this, key, value);

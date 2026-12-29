@@ -49,16 +49,41 @@
   let lastPathname = location.pathname;
   let offlineNotified = false;
   let sidebarsCollapsedDone = false;
+  let startupTimers = [];
 
-  const syncSpaRoute = () => {
-    if (location.pathname !== lastPathname) {
-      lastPathname = location.pathname;
-      offlineNotified = false;
-      sidebarsCollapsedDone = false;
-    }
+  const clearStartupTimers = () => {
+    for (const id of startupTimers) clearTimeout(id);
+    startupTimers = [];
   };
 
-  // 3) Collapse right chat & left nav ONLY when currently expanded
+  // 3) Immediately dismiss content classification / mature gates & cookie banners on load
+  const dismissOverlaysAndGates = () => {
+    try {
+      const matureBtn = document.querySelector(
+        'button[data-a-target="player-overlay-mature-accept"], button[data-a-target="content-classification-gate-overlay-start-watching-button"]'
+      );
+      if (matureBtn && !matureBtn.disabled) {
+        matureBtn.click();
+      } else {
+        const buttons = document.querySelectorAll('button');
+        for (const b of buttons) {
+          if (b.disabled) continue;
+          const t = (b.innerText || b.textContent || '').trim();
+          if (/^(Start Watching|시청 시작|시청 계속하기)$/i.test(t)) {
+            b.click();
+            break;
+          }
+        }
+      }
+
+      const consentBtn = document.querySelector('button[data-a-target="consent-banner-accept"]');
+      if (consentBtn && !consentBtn.disabled) {
+        consentBtn.click();
+      }
+    } catch (_) {}
+  };
+
+  // 4) Collapse right chat & left nav ONLY when currently expanded
   const collapseSidebars = () => {
     if (sidebarsCollapsedDone) return;
     try {
@@ -91,13 +116,29 @@
     } catch (_) {}
   };
 
-  // 4) Event-driven media & offline watcher (throttled DOM checks for near-zero CPU overhead)
+  // 5) Event-driven media & offline watcher (throttled DOM checks for near-zero CPU overhead)
   const notifyStreamEnded = (reason) => {
-    syncSpaRoute();
     if (offlineNotified) return;
     offlineNotified = true;
     try {
       chrome.runtime.sendMessage({ type: 'STREAM_ENDED', reason });
+    } catch (_) {}
+  };
+
+  const tryResumeVideo = (v) => {
+    if (!v || offlineNotified || !v.paused || v.ended) return;
+    try {
+      const p = v.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          // Fall back to muted playback immediately on profiles with low MEI / no user gesture
+          try {
+            v.muted = true;
+            const p2 = v.play();
+            if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
+          } catch (_) {}
+        });
+      }
     } catch (_) {}
   };
 
@@ -118,10 +159,14 @@
     enforceSilentVolume();
     m.addEventListener('volumechange', enforceSilentVolume, { passive: true });
     m.addEventListener('play', enforceSilentVolume, { passive: true });
-    m.addEventListener('loadedmetadata', enforceSilentVolume, { passive: true });
+    m.addEventListener('loadedmetadata', () => {
+      enforceSilentVolume();
+      if (m.tagName === 'VIDEO') tryResumeVideo(m);
+    }, { passive: true });
     m.addEventListener(
       'ended',
       () => {
+        if (location.pathname !== lastPathname) return;
         notifyStreamEnded('video_ended');
       },
       { passive: true }
@@ -129,7 +174,6 @@
   };
 
   const checkOfflineBanner = () => {
-    syncSpaRoute();
     if (offlineNotified) return;
     const pathNow = location.pathname || '';
     if (
@@ -149,9 +193,43 @@
     }
   };
 
-  document.querySelectorAll('video, audio').forEach(bindMedia);
-  collapseSidebars();
-  checkOfflineBanner();
+  const ensureActiveVideoPlaying = () => {
+    if (offlineNotified) return;
+    const mainEl = document.querySelector('main');
+    const videos = mainEl
+      ? Array.from(mainEl.querySelectorAll('video'))
+      : Array.from(document.querySelectorAll('video'));
+    if (videos.length === 0) return;
+    const alreadyPlaying = videos.some((v) => !v.paused && Number(v.readyState || 0) >= 2);
+    if (alreadyPlaying) return;
+    const candidate =
+      [...videos].sort((a, b) => Number(b.readyState || 0) - Number(a.readyState || 0))[0] || null;
+    if (candidate) tryResumeVideo(candidate);
+  };
+
+  function runDomMaintenance() {
+    if (location.pathname !== lastPathname) {
+      lastPathname = location.pathname;
+      offlineNotified = false;
+      sidebarsCollapsedDone = false;
+      scheduleStartupPasses();
+    }
+    dismissOverlaysAndGates();
+    document.querySelectorAll('video, audio').forEach(bindMedia);
+    collapseSidebars();
+    checkOfflineBanner();
+    ensureActiveVideoPlaying();
+  }
+
+  function scheduleStartupPasses() {
+    clearStartupTimers();
+    for (const delayMs of [400, 1200, 2800, 5500]) {
+      startupTimers.push(setTimeout(runDomMaintenance, delayMs));
+    }
+  }
+
+  runDomMaintenance();
+  scheduleStartupPasses();
 
   let domCheckScheduled = false;
   const scheduleDomMaintenance = () => {
@@ -159,10 +237,7 @@
     domCheckScheduled = true;
     setTimeout(() => {
       domCheckScheduled = false;
-      document.querySelectorAll('video, audio').forEach(bindMedia);
-      syncSpaRoute();
-      collapseSidebars();
-      checkOfflineBanner();
+      runDomMaintenance();
     }, 1500);
   };
 
